@@ -1075,23 +1075,26 @@ class DesktopPlugin(Plugin):
                 return {
                     "ok": False,
                     "silent": True,
-                    "detail": "电脑刚失败过，先停一会儿，不要马上再交新的电脑任务。",
+                    "detail": "电脑刚失败过，先停十几秒，不要马上再交新的电脑任务。",
                 }
             now = time.time()
             self._failed_tasks = [
-                (text, at) for text, at in self._failed_tasks if now - at < 1800
+                (text, at) for text, at in self._failed_tasks if now - at < 120
             ]
+            normalized = DesktopRuntime._normalize_task(task)
             for text, _at in self._failed_tasks:
-                if _task_similar(task, text) and not explicit_repeat:
+                # 只拦“原样重交”；换个准确的名字/做法应该允许重试，
+                # 否则名字归一化修复后也会被 30 分钟失败记录挡住。
+                if DesktopRuntime._normalize_task(text) == normalized and not explicit_repeat:
                     return {
                         "ok": False,
                         "silent": True,
-                        "detail": "这件电脑任务刚才失败过，先别换个说法继续追；"
-                        "等用户明确要求再重试。",
+                        "detail": "这件电脑任务刚才失败过，先别原样重交；"
+                        "换个准确的目标名或做法。",
                     }
             if self._last_task_failure and not explicit_repeat:
                 last_text, last_at = self._last_task_failure
-                if last_text == task and time.time() - last_at < 90:
+                if last_text == task and time.time() - last_at < 30:
                     return {
                         "ok": False,
                         "silent": True,
@@ -1101,7 +1104,7 @@ class DesktopPlugin(Plugin):
             # 之前可能会把同一个搜索/打开动作连交三次，既浪费步数也刷屏。
             if self._recent_success and not explicit_repeat:
                 ok_task, ok_at, ok_summary = self._recent_success
-                if now - ok_at < 120 and _task_duplicate(task, ok_task):
+                if now - ok_at < 30 and _task_duplicate(task, ok_task):
                     return {
                         "ok": True,
                         "silent": True,
@@ -1226,7 +1229,7 @@ class DesktopPlugin(Plugin):
                 )
             elif not cancelled and not pending:
                 self._last_task_failure = (task, time.time())
-                self._task_cooldown_until = time.time() + 60.0
+                self._task_cooldown_until = time.time() + 15.0
                 if not any(_task_similar(task, text) for text, _at in self._failed_tasks):
                     self._failed_tasks.append((task, time.time()))
                     self._failed_tasks = self._failed_tasks[-20:]

@@ -11,12 +11,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import html
 import json
 import os
 import re
+import tempfile
+import threading
 import time
 import traceback
+from pathlib import Path
 from typing import Optional
 
 from config.api_config import config
@@ -38,6 +42,7 @@ _SYSTEM = """你是辉夜在电脑上的操作手，只负责动手，不负责�
 可用动作：
 {"action":"launch","name":"程序名、exe 路径或快捷方式路径"}
 {"action":"snapshot"}
+{"action":"screenshot","reason":"界面读不到，想看当前窗口画面"}
 {"action":"click","id":"e12"}
 {"action":"set_value","id":"e12","text":"要写入的完整文本"}
 {"action":"type_text","text":"要输入的文字"}
@@ -88,6 +93,12 @@ _SYSTEM = """你是辉夜在电脑上的操作手，只负责动手，不负责�
 23. 关闭时出现标题含“确认关闭/确认”的弹窗，不要忽略；先看弹窗内容，任务确实要关就点“确定”，只是试探/不能关就点“取消”。选择要由当前任务决定。
 24. 只有【任务】明确要求“再做一次/再点一下/再翻一页/再发一次”时，才在该动作 JSON 里加 `"repeat_override": true`；其它情况不要加，重复动作会被动作阀拦下。
 25. 【上一步结果】里有 error_class 时按类型处理：stale_ref 先 snapshot；element_not_found/window_not_found 重新确认窗口；disabled 换控件或等待；timeout 等待后再看；dialog_open 先看弹窗内容再点确定/取消/不保存；permission_denied 直接 fail。
+26. 界面摘要显示“0 个可操作”或只有窗口标题时（Steam、游戏、自绘界面、CEF 空树），不要反复 snapshot 或盲点；用 {"action":"screenshot"} 获取当前窗口的文字描述后再决定。每个任务最多 3 次。
+27. 桌面图标优先用 click(id)（ListItem 支持 invoke）；不要用 click_at 猜图标坐标。桌面被全屏游戏挡住时，坐标点击会打到前台游戏。
+28. 动作后如果结果里出现“new_window/新窗口”，下一步先看新窗口摘要，不要继续点旧窗口；Steam 启动游戏可能慢，等窗口出现再操作。
+29. 打开 Steam 游戏时，优先直接 launch 桌面快捷方式或 steam:// 地址；任务说“打开/双击桌面上的 X”时系统会先尝试快捷方式，不要自己反复点图标。
+30. 启动前先看【本机目标清单】；任务名和清单名不完全一样也可以直接把任务里的名字交给 launch，系统会读取桌面/Steam/窗口清单做归一化和模糊匹配，不会直接按字面当程序名。
+31. launch 返回 pending/“启动中...”时不要 done；先 snapshot 或等待，等真正的目标窗口出现再继续。系统不会把“启动中...”当成成功。
 """
 
 
@@ -96,6 +107,122 @@ def _cfg_int(key: str, default: int) -> int:
         return int(config.get(key, default))
     except (TypeError, ValueError):
         return default
+
+
+def _run_coro_sync(coro):
+    """在操作手线程里同步等待视觉模型；操作手线程没有运行中的事件循环。"""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    box = {}
+
+    def runner():
+        try:
+            box["value"] = asyncio.run(coro)
+        except Exception as exc:
+            box["error"] = exc
+
+    thread = threading.Thread(target=runner, name="DesktopVision", daemon=True)
+    thread.start()
+    thread.join()
+    if box.get("error") is not None:
+        raise box["error"]
+    return box.get("value")
+
+
+def _vision_for_window(hwnd: int, task: str = "", title: str = "") -> str:
+    """对目标窗口截图并让视觉模型转成文字；UIA 全空时用它恢复“看得见”。
+
+    截图不是每一步都做：只在界面摘要没有可操作控件、或模型显式要 screenshot 时调用。
+    """
+    hwnd = int(hwnd or 0)
+    if not hwnd or not uia.window_exists(hwnd):
+        return ""
+    path = ""
+    try:
+        # 最小化/被遮挡时先还原并置前，避免截到前台别的全屏窗口。
+        try:
+            from . import input as desktop_input
+
+            desktop_input.focus_window(hwnd)
+            time.sleep(0.25)
+        except Exception:
+            pass
+        image = uia.capture_window_visible(hwnd)
+        if image is None or uia.image_blank(image):
+            temp = Path(tempfile.gettempdir()) / f"nhy_desktop_{os.getpid()}_{int(time.time())}.png"
+            shot = uia.screenshot(hwnd, str(temp))
+            if not shot.get("ok"):
+                return ""
+            path = str(temp)
+        else:
+            temp = Path(tempfile.gettempdir()) / f"nhy_desktop_{os.getpid()}_{int(time.time())}.png"
+            image.save(temp)
+            path = str(temp)
+
+        from core.llm_interface import describe_image_from_path
+
+        prompt = (
+            f"这是电脑任务「{task}」的当前窗口截图（{title or '目标窗口'}）。"
+            "请用中文简短描述界面上看到的内容，重点是：与任务有关的按钮、菜单、列表项、"
+            "文字，以及它们大致在窗口的左侧/中间/右侧、上/中/下部。"
+            "只写看到的，不要猜测，不要输出额外解释。"
+        )
+        text = _run_coro_sync(
+            describe_image_from_path(
+                path, prompt=prompt, max_chars=1200, max_tokens=1500, timeout=90.0
+            )
+        )
+        text = str(text or "").strip()
+        if text.startswith("[图片识别失败") or text.startswith("[图片文件不存在"):
+            append_log(text)
+            return ""
+        return text
+    except Exception as exc:
+        append_log(f"[电脑] 截图识别失败：{exc}")
+        return ""
+    finally:
+        if path:
+            try:
+                Path(path).unlink()
+            except OSError:
+                pass
+
+
+def _new_window_after(before, prefer: str = "", old_window: int = 0) -> dict:
+    """动作后新出现的顶层窗口；用于桌面图标启动游戏/弹出对话框后的自动切换。"""
+    before = set(before or ())
+    try:
+        items = uia.list_windows(only_titled=True)
+    except Exception:
+        return {}
+    terms = []
+    for term in re.findall(r"[a-z0-9][a-z0-9._-]{2,}", str(prefer or "").lower()):
+        terms.append(term)
+    for run in re.findall(r"[\u4e00-\u9fff]{2,}", str(prefer or "")):
+        terms.extend(run[index:index + 2] for index in range(len(run) - 1))
+    candidates = []
+    for item in items:
+        hwnd = int(item.get("hwnd") or 0)
+        title = str(item.get("title") or "").strip()
+        cls = str(item.get("class") or "")
+        if not hwnd or hwnd in before or hwnd == int(old_window or 0):
+            continue
+        if not item.get("visible") or not title:
+            continue
+        if cls in ("Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"):
+            continue
+        if title in ("Program Manager", "Windows 输入体验"):
+            continue
+        lowered = title.lower()
+        score = sum(1 for term in terms if term and term in lowered)
+        candidates.append((score, hwnd, title))
+    if not candidates:
+        return {}
+    candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    score, hwnd, title = candidates[0]
+    return {"hwnd": hwnd, "title": title, "score": score}
 
 
 def _compact_tree(text: str) -> str:
@@ -493,7 +620,7 @@ def _desktop_click_handoff(window: int, before: set, prefer: str = "") -> int:
 
 
 def _execute(plugin, backend: uia.UiaBackend, action: dict, window: int = 0,
-             prefer: str = "", registry=None) -> dict:
+             prefer: str = "", registry=None, shot_state=None) -> dict:
     kind = str(action.get("action") or "").strip().lower()
     if registry is not None:
         sid = str(action.get("id") or action.get("sid") or "")
@@ -508,6 +635,55 @@ def _execute(plugin, backend: uia.UiaBackend, action: dict, window: int = 0,
                 }
             action = dict(action)
             action["ref"] = record.ref
+    # 坐标动作必须先把目标窗口置前；否则全屏游戏/别的窗口会把点击吃掉。
+    if kind in ("click_at", "type_at", "drag", "scroll_at", "move") and window:
+        try:
+            from . import input as desktop_input
+
+            if int(uia.foreground_window() or 0) != int(window):
+                desktop_input.focus_window(int(window))
+                time.sleep(0.15)
+        except Exception:
+            pass
+    if kind == "screenshot":
+        if not bool(config.get("desktop_allow_screenshot", False)):
+            return {
+                "ok": False,
+                "error": "截图未开启：请在电脑插件面板打开“允许显式截图”",
+                "error_class": "permission_denied",
+            }
+        if shot_state is not None and int(shot_state.get("left", 0)) <= 0:
+            return {
+                "ok": False,
+                "error": "本任务的截图次数已经用完，改用现有文字/坐标判断",
+                "error_class": "permission_denied",
+            }
+        hwnd = int(window or 0) or int(uia.foreground_window() or 0)
+        if not hwnd:
+            return {"ok": False, "error": "没有可截图的窗口"}
+        if shot_state is not None:
+            shot_state["left"] = int(shot_state.get("left", 0)) - 1
+        title = uia.window_title(hwnd)
+        desc = _vision_for_window(
+            hwnd,
+            str(action.get("reason") or prefer or "当前任务"),
+            title,
+        )
+        if not desc:
+            return {
+                "ok": False,
+                "hwnd": hwnd,
+                "error": "截图识别没有返回内容",
+                "error_class": "vision_failed",
+            }
+        return {
+            "ok": True,
+            "hwnd": hwnd,
+            "title": title,
+            "description": desc,
+            "detail": desc[:800],
+            "via": "screenshot",
+        }
     if kind == "launch":
         name = str(action.get("name") or "")
         worker = plugin.worker_state()
@@ -516,6 +692,42 @@ def _execute(plugin, backend: uia.UiaBackend, action: dict, window: int = 0,
             result = plugin.worker_launch(name)
             hwnd = int(result.get("hwnd") or 0)
         else:
+            raw_name = name.strip().strip('"')
+            explicit_path = bool(
+                os.path.isfile(raw_name)
+                or re.search(r"[\\/]", raw_name)
+                or raw_name.lower().endswith((".exe", ".lnk", ".url", ".bat", ".cmd"))
+            )
+            if not explicit_path:
+                # 先读取桌面/Steam/窗口清单，再模糊匹配；名字不一致也能落到正确目标。
+                try:
+                    from . import targets
+
+                    resolved = targets.resolve_target(
+                        name, plugin=plugin, include_windows=True
+                    )
+                except Exception as exc:
+                    append_log(f"[电脑] 目标解析失败：{exc}")
+                    resolved = {}
+                if resolved.get("ambiguous"):
+                    return {
+                        "ok": False,
+                        "error": "找到多个可能的目标，请用更准确的名字",
+                        "error_class": "ambiguous_target",
+                        "candidates": resolved.get("candidates") or [],
+                    }
+                target = resolved.get("target")
+                if target is not None:
+                    launched_target = targets.launch_target(target, plugin)
+                    if launched_target.get("pending"):
+                        # 启动请求已发出，窗口可能稍后出现；这不是失败，
+                        # 但也不能把“启动中...”当成目标窗口已出现。
+                        launched_target["ok"] = True
+                        launched_target["hwnd"] = 0
+                        launched_target["detail"] = launched_target.get("summary") or ""
+                    if launched_target.get("ok") or launched_target.get("pending"):
+                        launched_target["matched"] = target.public()
+                        return launched_target
             before = {int(item["hwnd"]) for item in uia.list_windows(only_titled=True)}
             exe = ""
             try:
@@ -1101,6 +1313,14 @@ def run_task(plugin, task: str, context: str = "", goal_id: str = "",
     )
     profile = plugin.action_llm()
     started = time.time()
+    shot_state = {"left": max(0, _cfg_int("desktop_screenshot_budget", 3))}
+    auto_vision_done = set()
+    try:
+        baseline_windows = {
+            int(item["hwnd"]) for item in uia.list_windows(only_titled=True)
+        }
+    except Exception:
+        baseline_windows = set()
     TRACE.event(
         "goal_start", goal_id=goal_id, task=task,
         step_window=step_window, safety_max_steps=safety_max_steps,
@@ -1194,6 +1414,13 @@ def run_task(plugin, task: str, context: str = "", goal_id: str = "",
         apps_hint = "、".join(launchable[:16])
     except Exception:
         apps_hint = ""
+    try:
+        from . import targets as target_module
+
+        target_names = target_module.suggest_names(plugin, limit=30, include_windows=False)
+    except Exception:
+        target_names = []
+    targets_hint = "、".join(target_names)
 
     # 起步状态由插件 perform_task 的 detail 写入，这里不再重复一条。
 
@@ -1232,6 +1459,15 @@ def run_task(plugin, task: str, context: str = "", goal_id: str = "",
             }
         if time.time() - started > timeout:
             return {"ok": False, "summary": f"这件事做太久了，我先停下（{task}）", "lines": lines}
+
+        # 启动游戏/程序可能比单步慢：每一步开头看一眼有没有迟到的新窗口。
+        if window:
+            delayed = _new_window_after(baseline_windows, prefer, 0)
+            if delayed and delayed.get("score", 0) > 0 and delayed["hwnd"] != window:
+                window = int(delayed["hwnd"])
+                append_log(f"[电脑] 发现新窗口，切换目标：{delayed['title']}")
+        if window:
+            baseline_windows.add(int(window))
 
         # 工作桌面在跑、但还没有软件窗口时，不读宿主窗口的树：
         # 直接提示模型先 launch，避免把空桌面当成界面。
@@ -1326,6 +1562,28 @@ def run_task(plugin, task: str, context: str = "", goal_id: str = "",
         if not digest_snap.get("elements"):
             digest_snap["text"] = _compact_browser_web(raw_text)
         prompt_text = build_digest(digest_snap, registry, max_chars=7000)
+        # UIA 完全读不到（Steam/游戏/自绘界面）时，先自动补一张截图识别，
+        # 让动作模型至少“看得见”窗口，而不是连续 snapshot 空树。
+        if (
+            window
+            and "[控件] 0 个可操作" in prompt_text
+            and int(window) not in auto_vision_done
+            and shot_state["left"] > 0
+            and bool(config.get("desktop_allow_screenshot", False))
+        ):
+            desc = _vision_for_window(
+                int(window), task, uia.window_title(int(window))
+            )
+            if desc:
+                auto_vision_done.add(int(window))
+                shot_state["left"] -= 1
+                prompt_text += (
+                    "\n\n【截图识别（UIA 没有可操作控件，自动补）】\n" + desc
+                )
+                TRACE.event(
+                    "vision_auto", step=step, hwnd=int(window),
+                    chars=len(desc),
+                )
         plan_text = (plan.prompt_text() + "\n") if plan is not None else ""
         current_state = state_token(snap.get("text") or raw_text)
         messages = [
@@ -1338,6 +1596,8 @@ def run_task(plugin, task: str, context: str = "", goal_id: str = "",
                     f"【此刻的情况】{context or '没有额外背景'}\n"
                     f"【可启动的程序】{apps_hint or '（内置表为空）'}"
                     "（也可以直接给 exe/lnk 路径）\n"
+                    f"【本机目标清单】{targets_hint or '（没有读到桌面/Steam 目标）'}\n"
+                    "（launch 支持模糊名字；系统会先读桌面/Steam/窗口清单再匹配）\n"
                     f"【上一步结果】{last_result}\n"
                     f"【界面摘要】\n{prompt_text}\n\n"
                     f"这是第 {step} 步（软窗口 {step_window} 步；到窗口仍未完成会暂停，"
@@ -1499,8 +1759,15 @@ def run_task(plugin, task: str, context: str = "", goal_id: str = "",
             elif key:
                 launched_apps.add(key)
         try:
+            before_windows = {
+                int(item["hwnd"]) for item in uia.list_windows(only_titled=True)
+            }
+        except Exception:
+            before_windows = set()
+        try:
             result = launch_skip if launch_skip is not None else _execute(
-                plugin, backend, action, int(window or 0), prefer, registry
+                plugin, backend, action, int(window or 0), prefer, registry,
+                shot_state=shot_state,
             )
         except Exception as exc:
             # 单步异常不能带走整件事：记下原因，下一步让模型重新看界面。
@@ -1516,6 +1783,19 @@ def run_task(plugin, task: str, context: str = "", goal_id: str = "",
             result["ok"] = False
             result.setdefault("error", verification.get("reason") or "验收未通过")
             result["error_class"] = verification.get("error_class") or "verification_failed"
+        if (
+            result.get("ok")
+            and kind in ("click", "click_at", "key", "press_key", "type_text",
+                         "type_at", "paste", "set_value", "open_url")
+        ):
+            new_window = _new_window_after(before_windows, prefer, int(window or 0))
+            if new_window:
+                result["new_window"] = new_window
+                result["hwnd"] = int(new_window["hwnd"])
+                result["detail"] = (
+                    str(result.get("detail") or "")
+                    + f"；出现新窗口：{new_window['title']}"
+                ).strip("；")
         if int(result.get("hwnd") or 0):
             window = int(result["hwnd"])
         if plan is not None:

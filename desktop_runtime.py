@@ -9,11 +9,19 @@
 
 from __future__ import annotations
 
+import ctypes
+import os
 import queue
 import re
 import threading
 import time
+
+try:
+    import winreg
+except ImportError:  # 非 Windows 环境只用于导入/测试
+    winreg = None
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Optional
 
 from config.api_config import config
@@ -30,6 +38,17 @@ _CLOSE_RE = re.compile(
 )
 _DESKTOP_OPEN_RE = re.compile(
     r"^(?:请|帮我|麻烦|给我)?\s*打开\s*桌面(?:上|里)的\s*[「“\"']?(.+?)[」”\"']?\s*$"
+)
+# “双击/点击桌面上的 X 图标打开它”也走确定性路径；这类任务不该让
+# 操作手用坐标在桌面和全屏窗口之间反复猜。
+_DESKTOP_ICON_RE = re.compile(
+    r"^(?:请|帮我|麻烦|给我)?\s*(?:双击|点击|点开|打开)\s*桌面(?:上|里)的\s*"
+    r"[「“\"']?(.+?)[」”\"']?\s*(?:图标)?\s*(?:打开|启动|运行|点开)?\s*(?:它|吧)?\s*[。.!！]?$"
+)
+_STEAM_OPEN_RE = re.compile(
+    r"^(?:请|帮我|麻烦|给我)?\s*(?:在\s*)?steam\s*(?:里|中|库里)?\s*"
+    r"(?:打开|启动|运行|找|搜索|搜)\s*[「“\"']?(.+?)[」”\"']?\s*[。.!！]?$",
+    re.IGNORECASE,
 )
 _COMPLEX_RE = re.compile(
     r"(并|然后|接着|之后|输入|写|搜索|发给|告诉|查看|看看|点|选择|登录|下载|复制|粘贴|切到|会话|聊天|进程|任务管理器)"
@@ -83,7 +102,328 @@ def _find_window(plugin, name: str, prefer: str = "") -> int:
     return 0
 
 
+def _desktop_dirs() -> list:
+    """当前用户桌面 + 公共桌面；桌面可能被重定向到非用户目录。"""
+    dirs = []
+    try:
+        buf = ctypes.create_unicode_buffer(260)
+        if ctypes.windll.shell32.SHGetFolderPathW(None, 0x0010, None, 0, buf) == 0:
+            if buf.value:
+                dirs.append(Path(buf.value))
+    except Exception:
+        pass
+    public = os.environ.get("PUBLIC")
+    if public:
+        dirs.append(Path(public) / "Desktop")
+    result = []
+    seen = set()
+    for item in dirs:
+        key = str(item).lower()
+        if key not in seen:
+            seen.add(key)
+            result.append(item)
+    return result
+
+
+def _find_desktop_shortcut(name: str) -> Optional[Path]:
+    """按桌面图标名找 .lnk/.url；Steam 游戏通常是 .url（steam://rungameid/…）。"""
+    needle = str(name or "").strip().lower()
+    if not needle:
+        return None
+    matches = []
+    for folder in _desktop_dirs():
+        try:
+            for path in folder.iterdir():
+                if path.suffix.lower() not in (".lnk", ".url"):
+                    continue
+                stem = path.stem.strip().lower()
+                if stem == needle:
+                    matches.append((0, path))
+                elif needle in stem or stem in needle:
+                    matches.append((1, path))
+        except OSError:
+            continue
+    if not matches:
+        return None
+    matches.sort(key=lambda item: (item[0], len(item[1].stem)))
+    return matches[0][1]
+
+
+def _launch_desktop_shortcut(path: Path) -> dict:
+    """直接执行桌面快捷方式；.url 优先取出 URL（steam:// 也能被 ShellExecute 处理）。"""
+    try:
+        if path.suffix.lower() == ".url":
+            text = path.read_text(encoding="utf-8", errors="ignore")
+            match = re.search(r"(?im)^URL=(.+)$", text)
+            target = match.group(1).strip() if match else ""
+            if target:
+                os.startfile(target)
+                return {"ok": True, "url": target}
+        os.startfile(str(path))
+        return {"ok": True, "path": str(path)}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def _steam_roots() -> list:
+    """Steam 安装目录：注册表优先，再退回常见路径。"""
+    roots = []
+    if winreg is not None:
+        for hive, key_name, value_name in (
+            (winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam", "SteamPath"),
+            (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Valve\Steam", "InstallPath"),
+            (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Valve\Steam", "InstallPath"),
+        ):
+            try:
+                with winreg.OpenKey(hive, key_name) as key:
+                    value = str(winreg.QueryValueEx(key, value_name)[0] or "")
+                    if value:
+                        roots.append(Path(value))
+            except OSError:
+                continue
+    for candidate in (
+        Path(r"C:\Program Files (x86)\Steam"),
+        Path(r"C:\Program Files\Steam"),
+        Path(r"C:\Files\app\steam\steam"),
+    ):
+        roots.append(candidate)
+    result = []
+    seen = set()
+    for item in roots:
+        key = str(item).lower()
+        if key not in seen and item.is_dir():
+            seen.add(key)
+            result.append(item)
+    return result
+
+
+def _steam_libraries() -> list:
+    libraries = []
+    for root in _steam_roots():
+        libraries.append(root)
+        vdf = root / "steamapps" / "libraryfolders.vdf"
+        try:
+            text = vdf.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        for match in re.finditer(r'"path"\s+"([^"]+)"', text):
+            path = Path(match.group(1).replace("\\\\", "\\"))
+            if path.is_dir():
+                libraries.append(path)
+    result = []
+    seen = set()
+    for item in libraries:
+        key = str(item).lower()
+        if key not in seen:
+            seen.add(key)
+            result.append(item)
+    return result
+
+
+def _find_steam_app(name: str):
+    """在 Steam 库清单里按名字找 appid；找不到返回 (0, "")。"""
+    needle = re.sub(r"\s+", "", str(name or "").lower())
+    if not needle:
+        return 0, ""
+    # 中文桌面快捷方式名可能和 Steam 清单里的日文/英文名不同；
+    # .url 里的 steam://rungameid/<id> 是最可靠的映射。
+    shortcut = _find_desktop_shortcut(name)
+    if shortcut is not None and shortcut.suffix.lower() == ".url":
+        try:
+            text = shortcut.read_text(encoding="utf-8", errors="ignore")
+            match = re.search(r"(?i)steam://rungameid/(\d+)", text)
+            if match:
+                return int(match.group(1)), shortcut.stem
+        except OSError:
+            pass
+    best = (0, -1, 0, "")
+    for library in _steam_libraries():
+        for manifest in (library / "steamapps").glob("appmanifest_*.acf"):
+            try:
+                text = manifest.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            appid_match = re.search(r'"appid"\s+"(\d+)"', text)
+            name_match = re.search(r'"name"\s+"([^"]+)"', text)
+            if not appid_match or not name_match:
+                continue
+            app_name = name_match.group(1)
+            compact = re.sub(r"\s+", "", app_name.lower())
+            if compact == needle:
+                score = 3
+            elif needle in compact:
+                score = 2
+            elif compact and compact in needle:
+                score = 1
+            else:
+                continue
+            candidate = (score, -len(compact), int(appid_match.group(1)), app_name)
+            if candidate > best:
+                best = candidate
+    if best[0] <= 0:
+        return 0, ""
+    return best[2], best[3]
+
+
+def _launch_steam_app(appid: int) -> dict:
+    try:
+        os.startfile(f"steam://rungameid/{int(appid)}")
+        return {"ok": True, "url": f"steam://rungameid/{int(appid)}"}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def _open_steam_app(plugin, name: str) -> Optional[dict]:
+    """按 Steam 库清单直接启动游戏，完全绕过 Steam 的 UIA（Steam 是 SDL 空树）。"""
+    name = str(name or "").strip()
+    if not name:
+        return None
+    existing = _find_window(plugin, name, name)
+    if existing:
+        try:
+            from . import input as desktop_input
+
+            desktop_input.focus_window(existing)
+        except Exception:
+            pass
+        return {
+            "ok": True,
+            "summary": f"{name} 已经在运行，我直接切到它",
+            "hwnd": int(existing),
+            "lines": [],
+        }
+    appid, app_name = _find_steam_app(name)
+    if not appid:
+        return None
+    before = {int(item["hwnd"]) for item in uia.list_windows(only_titled=True)}
+    launched = _launch_steam_app(appid)
+    if not launched.get("ok"):
+        return None
+    from .desktop_operator import _find_new_window
+
+    hwnd = _find_new_window(0, before, prefer=name, timeout=20.0)
+    if not hwnd:
+        hwnd = _find_window(plugin, app_name, name)
+    if hwnd:
+        try:
+            from . import input as desktop_input
+
+            desktop_input.focus_window(int(hwnd))
+        except Exception:
+            pass
+        return {
+            "ok": True,
+            "summary": f"从 Steam 启动并切到了{app_name}",
+            "hwnd": int(hwnd),
+            "lines": [],
+        }
+    return {
+        "ok": False,
+        "pending": True,
+        "still_trying": True,
+        "summary": f"已让 Steam 启动{app_name}，窗口还没出来；可以继续等或停止。",
+        "lines": [],
+    }
+
+
+def _resolve_named_target(plugin, name: str) -> Optional[dict]:
+    """先读本机目标清单，再归一化/模糊匹配；不直接猜程序名。"""
+    name = str(name or "").strip()
+    if not name:
+        return None
+    try:
+        from . import targets
+
+        resolved = targets.resolve_target(name, plugin=plugin, include_windows=True)
+    except Exception as exc:
+        append_log(f"[电脑] 读取目标清单失败：{exc}")
+        return None
+    if resolved.get("ambiguous"):
+        names = "、".join(
+            str(item.get("name") or "") for item in resolved.get("candidates") or []
+        )
+        return {
+            "ok": False,
+            "ambiguous": True,
+            "summary": f"找到多个可能的「{name}」：{names}；请说得更具体",
+            "candidates": resolved.get("candidates") or [],
+            "lines": [],
+        }
+    target = resolved.get("target")
+    if target is None:
+        return None
+    try:
+        from . import targets
+
+        result = targets.launch_target(target, plugin)
+    except Exception as exc:
+        return {"ok": False, "summary": f"启动{name}失败：{exc}", "lines": []}
+    result.setdefault("matched", target.public())
+    return result
+
+
 def _open_desktop_icon(plugin, name: str) -> Optional[dict]:
+    name = str(name or "").strip()
+    if not name:
+        return None
+
+    # 先读桌面/Steam/窗口清单，再做模糊匹配；这一步能把
+    # “游戏《魔女审判》”这种任务名对上“魔法少女的魔女审判”。
+    resolved = _resolve_named_target(plugin, name)
+    if resolved is not None:
+        return resolved
+
+    # 已经在运行就直接切过去，避免重复启动。
+    existing = _find_window(plugin, name, name)
+    if existing:
+        try:
+            from . import input as desktop_input
+
+            desktop_input.focus_window(existing)
+        except Exception:
+            pass
+        return {
+            "ok": True,
+            "summary": f"{name} 已经打开，我直接切到它",
+            "hwnd": int(existing),
+            "lines": [],
+        }
+
+    from .desktop_operator import _find_new_window
+
+    before = {int(item["hwnd"]) for item in uia.list_windows(only_titled=True)}
+    shortcut = _find_desktop_shortcut(name)
+    if shortcut is not None:
+        launched = _launch_desktop_shortcut(shortcut)
+        if launched.get("ok"):
+            new_hwnd = _find_new_window(0, before, prefer=name, timeout=15.0)
+            if not new_hwnd:
+                new_hwnd = _find_window(plugin, name, name)
+            if new_hwnd:
+                try:
+                    from . import input as desktop_input
+
+                    desktop_input.focus_window(int(new_hwnd))
+                except Exception:
+                    pass
+                return {
+                    "ok": True,
+                    "summary": f"从桌面快捷方式打开了{name}",
+                    "hwnd": int(new_hwnd),
+                    "lines": [],
+                }
+            return {
+                "ok": False,
+                "pending": True,
+                "still_trying": True,
+                "summary": (
+                    f"已经让{name}的快捷方式启动，但窗口还没出来；"
+                    "Steam 游戏可能还在加载，可以继续等或停止。"
+                ),
+                "lines": [],
+            }
+
+    # 快捷方式不存在或执行失败：退回桌面图标语义点击。
     icons = uia.desktop_icons(limit=120)
     target = next(
         (item for item in icons if name.lower() in str(item.get("name") or "").lower()),
@@ -91,13 +431,10 @@ def _open_desktop_icon(plugin, name: str) -> Optional[dict]:
     )
     if target is None:
         return None
-    before = {int(item["hwnd"]) for item in uia.list_windows(only_titled=True)}
     result = uia.backend().click(target["ref"])
     if not result.get("ok"):
         return None
-    from .desktop_operator import _find_new_window
-
-    new_hwnd = _find_new_window(0, before, prefer=name, timeout=4.0)
+    new_hwnd = _find_new_window(0, before, prefer=name, timeout=8.0)
     if not new_hwnd:
         foreground = uia.foreground_window()
         if foreground and int(foreground) not in before:
@@ -129,10 +466,27 @@ def try_fast_task(plugin, task: str, context: str = "") -> Optional[dict]:
         return agent_result
 
     text = str(task or "").strip()
-    if not text or _COMPLEX_RE.search(text):
+    if not text:
         return None
 
-    desktop_match = _DESKTOP_OPEN_RE.match(text)
+    steam_match = _STEAM_OPEN_RE.match(text)
+    if steam_match:
+        name = _clean_name(steam_match.group(1))
+        if name:
+            result = _resolve_named_target(plugin, name)
+            if result is not None:
+                return result
+            result = _open_steam_app(plugin, name)
+            if result is not None:
+                return result
+            return {
+                "ok": False,
+                "summary": f"Steam 库里没有找到{name}",
+                "lines": [],
+            }
+
+    # 桌面图标类任务先于“复杂任务”判断：任务里的“双击/点”不该把它推给操作手。
+    desktop_match = _DESKTOP_OPEN_RE.match(text) or _DESKTOP_ICON_RE.match(text)
     if desktop_match:
         name = _clean_name(desktop_match.group(1))
         if name:
@@ -145,10 +499,16 @@ def try_fast_task(plugin, task: str, context: str = "") -> Optional[dict]:
                 "lines": [],
             }
 
+    if _COMPLEX_RE.search(text):
+        return None
+
     open_match = _OPEN_RE.match(text)
     if open_match:
         name = _clean_name(open_match.group(1))
         if name and not any(key in name for key in ("电脑", "屏幕", "系统", "关机")):
+            resolved = _resolve_named_target(plugin, name)
+            if resolved is not None:
+                return resolved
             existing = _find_window(plugin, name, f"{task} {context}")
             if existing:
                 try:
@@ -179,11 +539,22 @@ def try_fast_task(plugin, task: str, context: str = "") -> Optional[dict]:
                         "hwnd": int(hwnd),
                         "lines": [],
                     }
+                # 启动进程没有自己的窗口（如 Steam 游戏）：再看桌面快捷方式/Steam 库。
+                icon_result = _open_desktop_icon(plugin, name)
+                if icon_result is None:
+                    icon_result = _open_steam_app(plugin, name)
+                if icon_result is not None:
+                    return icon_result
                 return {
                     "ok": False,
                     "summary": f"启动了{name}，但没找到它的窗口",
                     "lines": [],
                 }
+            icon_result = _open_desktop_icon(plugin, name)
+            if icon_result is None:
+                icon_result = _open_steam_app(plugin, name)
+            if icon_result is not None:
+                return icon_result
             return {
                 "ok": False,
                 "summary": f"打不开{name}：{launched.get('error') or '未知原因'}",

@@ -32,6 +32,12 @@ plugins/desktop/
 本插件的 `snapshot` 默认压缩树（深度 12、节点上限 400、折叠标题栏/滚动条），
 动作后 `diff=true` 只回变化。
 
+**例外：UIA 完全空时**（Steam、游戏、部分自绘界面）如果开启了
+`desktop_allow_screenshot`，操作手会自动截一张当前窗口的图，交给视觉模型转成
+文字摘要再继续；每个任务最多 `desktop_screenshot_budget` 次（默认 3）。
+模型也可以主动输出 `{"action":"screenshot"}` 再看一次。截图不会把原始图片塞进
+文本提示词，只回传描述；有 UIA 控件的日常窗口不会截图。
+
 ## 工具（MCP）
 
 `list_windows / snapshot / click / set_value / type_text / press_key / focus /
@@ -50,6 +56,21 @@ type_at / drag / scroll_at`
 - `screenshot` 必须显式调用，且受 `desktop_allow_screenshot` 控制。
 - MCP 的 stdin/stdout 强制 UTF-8，避免 Windows 管道把中文变成 GBK 乱码。
 
+## Steam / 游戏
+
+- 桌面图标如果是 `.url`（Steam 游戏常见），优先直接执行 `steam://rungameid/<id>`，
+  不再靠坐标双击；图标名和 Steam 清单里的语言不一致也能通过 `.url` 找到 appid。
+- `在 Steam 里打开 X` 会先查桌面 `.url`，再查 `steamapps/appmanifest_*.acf`，
+  找到 appid 后直接 `steam://` 启动，绕开 Steam 的空 UIA 树。
+- 点击桌面图标/启动游戏后，新出现的顶层窗口会被自动接管为下一步目标；
+  不会一直对着旧桌面反复点击。
+- Steam 窗口本身 UIA 是空的（SDL_app）。开启截图识别后，第一步会自动补一张
+  截图并转成文字摘要；模型也可以继续用 `screenshot` 看当前画面。
+- 坐标点击前会先还原并置前目标窗口，避免点击被前台全屏游戏吃掉。
+- `launch` 和桌面快路径会**先读取**桌面 `.lnk/.url`、Steam 库清单、已打开窗口和
+  内置程序表，再做名称归一化与模糊匹配；例如“打开游戏《魔女审判》”能对上
+  “魔法少女的魔女审判”。命中多个不同目标时会列出候选，不替用户猜。
+
 ## 配置（`config/api_config.json`）
 
 | 键 | 默认 | 说明 |
@@ -57,7 +78,8 @@ type_at / drag / scroll_at`
 | `desktop_max_steps` | 12 | 单个任务最多几步 |
 | `desktop_task_timeout` | 180 | 单个任务超时（秒） |
 | `desktop_thought_window` | 10 | 插件运行时把短期思考窗口设为 9~11 |
-| `desktop_allow_screenshot` | false | 是否允许显式截图 |
+| `desktop_allow_screenshot` | false | UIA 完全读不到时是否允许自动/主动截图识别 |
+| `desktop_screenshot_budget` | 3 | 每个任务最多截图识别几次（自动补图和模型主动截图共用） |
 | `desktop_observe_software` | true | 软件打开后由电脑插件读窗口 |
 | `desktop_use_real_desktop` | false | true=直接操作真实 Windows 桌面，不启动虚拟工作桌面 |
 | `desktop_launch_mode` | auto | auto=已打开就复用镜像，否则新开；new=总是新开；reuse=只复用镜像 |

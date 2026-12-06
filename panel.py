@@ -18,6 +18,7 @@ _FIELDS = (
     "desktop_snapshot_cache_ttl",
     "desktop_thought_window",
     "desktop_allow_screenshot",
+    "desktop_screenshot_budget",
     "desktop_observe_software",
     "desktop_launch_mode",
     "desktop_window_mode",
@@ -88,9 +89,17 @@ class DesktopPanelProvider(PanelProvider):
                 },
                 {
                     "key": "desktop_allow_screenshot",
-                    "label": "允许显式截图（默认关闭）",
+                    "label": "允许截图识别（UIA 读不到时）",
                     "type": "bool",
-                    "help": "只有画布、游戏、自绘界面这类无障碍树读不到内容时，操作手才可以主动截图；日常操作不会截屏。",
+                    "help": "开启后，Steam、游戏、自绘界面这类无障碍树为空时，操作手会自动截图交给视觉模型读一次；也可以自己用 screenshot 动作再看。每个任务最多 desktop_screenshot_budget 次（默认 3）。",
+                },
+                {
+                    "key": "desktop_screenshot_budget",
+                    "label": "每任务截图上限",
+                    "type": "number",
+                    "min": 0,
+                    "max": 10,
+                    "help": "自动补图和模型主动 screenshot 共用这个次数；设为 0 等于关闭本任务的截图识别。",
                 },
                 {
                     "key": "desktop_observe_software",
@@ -232,6 +241,7 @@ class DesktopPanelProvider(PanelProvider):
         for key in (
             "desktop_step_window", "desktop_task_timeout", "desktop_thought_window",
             "desktop_runtime_idle_interval", "desktop_snapshot_cache_ttl",
+            "desktop_screenshot_budget",
         ):
             if key in values and str(values.get(key) or "").strip() != "":
                 try:
@@ -247,6 +257,8 @@ class DesktopPanelProvider(PanelProvider):
 
         window = int(cfg.get("desktop_thought_window") or 10)
         cfg["desktop_thought_window"] = max(9, min(11, window))
+        budget = int(cfg.get("desktop_screenshot_budget") or 0)
+        cfg["desktop_screenshot_budget"] = max(0, min(10, budget))
 
         if "desktop_launch_mode" in values:
             mode = str(values.get("desktop_launch_mode") or "").strip().lower()
