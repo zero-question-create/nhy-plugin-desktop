@@ -866,6 +866,12 @@ class DesktopRuntime:
             if self._stop.is_set():
                 goal.status = "cancelled"
                 break
+            if getattr(self.plugin, "_cognition_stopped", False):
+                goal.cancel_reason = "认知循环已停止"
+                goal.cancel.set()
+                goal.status = "cancelled"
+                self._emit_receipt(goal, "cancelled", summary=goal.cancel_reason, force=True)
+                continue
             # 先登记为 active，再进 _run_goal；否则 cancel() 在
             # “刚取出队列、还没设置 active”的窗口里会以为没有任务可取消。
             with self._lock:

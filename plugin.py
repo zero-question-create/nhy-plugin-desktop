@@ -21,6 +21,7 @@ import time
 
 from config.api_config import config
 from plugins.base import Capability, Plugin
+from utils.monitor import append_log
 from . import uia
 from .notepad import NotepadReader
 from .desktop_runtime import DesktopRuntime, try_fast_task
@@ -100,6 +101,7 @@ class DesktopPlugin(Plugin):
         super().__init__(settings)
         self._lock = threading.RLock()
         self._running = False
+        self._cognition_stopped = False
         self._runtime = None
         self._task = None
         self._thread = None
@@ -877,6 +879,28 @@ class DesktopPlugin(Plugin):
     def is_running(self) -> bool:
         return bool(self._running)
 
+    # ---------- 认知循环启停联动 ----------
+    def on_cognition_start(self) -> None:
+        """认知循环恢复：电脑动作层重新允许接收任务。"""
+        with self._lock:
+            self._cognition_stopped = False
+        append_log("[电脑] 认知循环已启动，动作层恢复接收任务")
+
+    def on_cognition_stop(self, reason: str = "") -> None:
+        """认知循环停止：取消当前电脑动作，并暂停接收新任务。
+
+        插件本身和桌面观察器保持运行；只是不再执行动作循环。
+        """
+        with self._lock:
+            self._cognition_stopped = True
+            cancel_event = self._task_cancel
+        runtime = self._runtime
+        if runtime is not None:
+            runtime.cancel(reason or "认知循环停止")
+        if cancel_event is not None:
+            cancel_event.set()
+        append_log("[电脑] 认知循环停止：取消当前动作，暂停接收新任务")
+
     def apply_settings(self) -> None:
         """面板保存后热应用：思考窗口与常驻运行时。"""
         if self._running:
@@ -1007,6 +1031,23 @@ class DesktopPlugin(Plugin):
         task = str(task or "").strip()
         if not task:
             return {"ok": False, "detail": "没有要交办的事"}
+        with self._lock:
+            cognition_stopped = self._cognition_stopped
+        if cognition_stopped:
+            try:
+                from core.cognition import is_cognitive_running
+                if is_cognitive_running():
+                    with self._lock:
+                        self._cognition_stopped = False
+                    cognition_stopped = False
+            except Exception:
+                pass
+        if cognition_stopped:
+            return {
+                "ok": False,
+                "silent": True,
+                "detail": "认知循环已停止；启动认知循环后才能交办电脑任务。",
+            }
         # 用户明确说“再试一次/重新打开/继续做”时，允许越过目标级去重；
         # 具体动作的重复仍由 ActionValve 的 repeat_override 控制。
         explicit_repeat = bool(re.search(
