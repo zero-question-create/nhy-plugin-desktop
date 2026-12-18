@@ -147,9 +147,12 @@ def _steam_apps() -> list:
             if appid in seen:
                 continue
             seen.add(appid)
+            installdir_match = re.search(r'"installdir"\s+"([^"]+)"', text)
+            installdir = installdir_match.group(1) if installdir_match else ""
             targets.append(Target(
                 kind="steam", name=name_match.group(1), appid=appid,
                 url=f"steam://rungameid/{appid}", detail="Steam 库",
+                extra={"installdir": installdir} if installdir else {},
             ))
     return targets
 
@@ -167,8 +170,10 @@ def _desktop_icons() -> list:
     return targets
 
 
-def _windows() -> list:
+def _windows(appid_names: dict = None, steam_apps: list = None) -> list:
     targets = []
+    appid_names = appid_names or {}
+    steam_apps = steam_apps or []
     try:
         items = uia.list_windows(only_titled=True)
     except Exception:
@@ -181,8 +186,29 @@ def _windows() -> list:
             continue
         if not item.get("visible"):
             continue
+        process = ""
+        try:
+            process = str(uia.process_image(int(item.get("pid") or 0)) or "")
+        except Exception:
+            process = ""
+        lowered = process.lower()
+        appid = 0
+        aliases = []
+        for app in steam_apps:
+            installdir = str((app.extra or {}).get("installdir") or "")
+            if installdir and installdir.lower() in lowered:
+                appid = int(app.appid or 0)
+                aliases.extend(appid_names.get(appid, []))
+                aliases.append(app.name)
+                aliases.append(installdir)
+                break
+        exe_stem = Path(process).stem if process else ""
+        if exe_stem:
+            aliases.append(exe_stem)
+        aliases = list(dict.fromkeys(name for name in aliases if name))
         targets.append(Target(
-            kind="window", name=title, hwnd=hwnd, detail="已打开窗口",
+            kind="window", name=title, hwnd=hwnd, appid=appid,
+            detail="已打开窗口", extra={"aliases": aliases} if aliases else {},
         ))
     return targets
 
@@ -205,22 +231,28 @@ def _builtin_apps() -> list:
 def read_targets(plugin=None, include_windows: bool = True) -> list:
     """读取本机可启动/可操作目标；桌面和 Steam 清单是主要来源。"""
     targets = []
-    targets.extend(_desktop_shortcuts())
-    targets.extend(_steam_apps())
+    desktop = _desktop_shortcuts()
+    steam = _steam_apps()
+    targets.extend(desktop)
+    targets.extend(steam)
     targets.extend(_desktop_icons())
     targets.extend(_builtin_apps())
+    appid_names = {}
+    for target in desktop + steam:
+        if target.appid:
+            appid_names.setdefault(int(target.appid), []).append(target.name)
     if include_windows:
-        targets.extend(_windows())
+        targets.extend(_windows(appid_names, steam))
     return targets
 
 
-def _score(query: str, target: Target) -> float:
+def _score_name(query: str, name: str) -> float:
     qn = normalize_name(query)
-    cn = normalize_name(target.name)
+    cn = normalize_name(name)
     if not qn or not cn:
         return 0.0
     q_aliases = _aliases(query)
-    c_aliases = _aliases(target.name)
+    c_aliases = _aliases(name)
     if q_aliases & c_aliases:
         return 100.0
 
@@ -235,12 +267,20 @@ def _score(query: str, target: Target) -> float:
             overlap = len(q_bigrams & c_bigrams) / max(1, len(q_bigrams | c_bigrams))
             score = max(score, overlap * 58.0)
         q_words = set(re.findall(r"[a-z0-9][a-z0-9._-]+", str(query).lower()))
-        c_words = set(re.findall(r"[a-z0-9][a-z0-9._-]+", target.name.lower()))
+        c_words = set(re.findall(r"[a-z0-9][a-z0-9._-]+", str(name).lower()))
         if q_words and c_words:
             score = max(
                 score,
                 len(q_words & c_words) / max(1, len(q_words | c_words)) * 52.0,
             )
+    return score
+
+
+def _score(query: str, target: Target) -> float:
+    names = [target.name] + list((target.extra or {}).get("aliases") or [])
+    score = max((_score_name(query, name) for name in names), default=0.0)
+    if score <= 0:
+        return 0.0
 
     if target.kind == "window":
         score += 6.0          # 已经打开的窗口优先复用
@@ -269,28 +309,47 @@ def resolve_target(name: str, plugin=None, include_windows: bool = True,
             scored.append(target)
     scored.sort(key=lambda item: item.score, reverse=True)
 
-    # 同名目标只保留最可执行的一项（窗口 > 桌面快捷方式 > Steam > app > 图标）。
+    # 同名/同别名目标只保留最可执行的一项（窗口 > 桌面快捷方式 > Steam > app > 图标）。
+    def keys_of(item: Target) -> set:
+        names = [item.name] + list((item.extra or {}).get("aliases") or [])
+        return {
+            key for key in (normalize_name(value).lower() for value in names) if key
+        }
+
     unique = []
-    seen = set()
+    seen_keys = set()
+    key_sets = {}
     seen_appids = set()
     for target in scored:
-        key = normalize_name(target.name).lower()
-        if key in seen:
+        keys = keys_of(target)
+        duplicate = None
+        if keys & seen_keys:
+            duplicate = next(
+                (item for item in unique if key_sets[id(item)] & keys), None
+            )
+        elif target.appid and int(target.appid) in seen_appids:
+            duplicate = next(
+                (item for item in unique
+                 if item.appid and int(item.appid) == int(target.appid)),
+                None,
+            )
+        if duplicate is not None:
+            # 把重复目标的真实名字合并成窗口/快捷方式的别名。
+            aliases = duplicate.extra.setdefault("aliases", [])
+            for value in [target.name] + list((target.extra or {}).get("aliases") or []):
+                if value and value != duplicate.name and value not in aliases:
+                    aliases.append(value)
+            if target.appid and not duplicate.appid:
+                duplicate.appid = int(target.appid)
+            merged = key_sets[id(duplicate)] | keys
+            key_sets[id(duplicate)] = merged
+            seen_keys |= merged
             continue
-        if target.appid and int(target.appid) in seen_appids:
-            # 同一 appid 的 Steam 清单名/快捷方式名合并成别名，
-            # 游戏窗口标题可能是英文名，也可能是中文/日文名。
-            for existing in unique:
-                if existing.appid and int(existing.appid) == int(target.appid):
-                    aliases = existing.extra.setdefault("aliases", [])
-                    if target.name not in aliases:
-                        aliases.append(target.name)
-                    break
-            continue
-        seen.add(key)
+        unique.append(target)
+        key_sets[id(target)] = keys
+        seen_keys |= keys
         if target.appid:
             seen_appids.add(int(target.appid))
-        unique.append(target)
     if not unique:
         return {
             "ok": False, "normalized": normalize_name(query),

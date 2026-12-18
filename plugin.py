@@ -27,6 +27,9 @@ from .notepad import NotepadReader
 from .desktop_runtime import DesktopRuntime, try_fast_task
 from .worker_client import DesktopWorker
 
+# UIA 通常为空的游戏/自绘窗口：用不抢焦点的抓帧 + 视觉描述补进提示词。
+_VISUAL_WINDOW_CLASSES = {"UnityWndClass", "SDL_app", "UnrealWindow"}
+
 
 def _prefer_terms(text: str) -> list:
     """把任务文本拆成可用于窗口标题匹配的短词（中文 2~4 字 + 英文/数字）。"""
@@ -110,6 +113,7 @@ class DesktopPlugin(Plugin):
         self._last_observe = 0.0
         self._observe_stop = threading.Event()
         self._observe_thread = None
+        self._visual_seen = {}
         self._active_notepad = 0
         self._last_task_failure = None
         self._result_token = 0
@@ -491,35 +495,36 @@ class DesktopPlugin(Plugin):
         try:
             if self._real_mode():
                 hwnd = self._notepad_hwnd()
-                if not hwnd:
-                    return
-                self._active_notepad = hwnd
-                # 记事本按编辑区高度分页读完整内容；不再只取前 40 行/120 字。
-                page = NotepadReader().read_page(hwnd, current_page=True)
-                if page.get("ok"):
-                    from core.apps import APP_CONTEXT
+                if hwnd:
+                    self._active_notepad = hwnd
+                    # 记事本按编辑区高度分页读完整内容；不再只取前 40 行/120 字。
+                    page = NotepadReader().read_page(hwnd, current_page=True)
+                    if page.get("ok"):
+                        from core.apps import APP_CONTEXT
 
-                    body = (
-                        f"记事本第 {page.get('page')}/{page.get('pages')} 页"
-                        f"（共 {page.get('total_lines')} 行）：\n{page.get('content') or ''}"
-                    )
-                    APP_CONTEXT.remember_state("desktop_app_记事本", body)
-                    APP_CONTEXT.remember_state(
-                        "desktop_notepad_page",
-                        f"[记事本第 {page.get('page')}/{page.get('pages')} 页]\n"
-                        f"{page.get('content') or ''}",
-                    )
-                    return
-                snap = uia.backend().snapshot(hwnd, max_nodes=300, depth=12)
-                lines = [ln for ln in (snap.get("text") or "").splitlines() if ln.strip()]
-                if not self._tree_meaningful(lines):
-                    return
-                body = "记事本窗口里现在能看到：\n" + "\n".join(
-                    self._readable_tree_lines(lines)
-                )
-                from core.apps import APP_CONTEXT
+                        body = (
+                            f"记事本第 {page.get('page')}/{page.get('pages')} 页"
+                            f"（共 {page.get('total_lines')} 行）：\n{page.get('content') or ''}"
+                        )
+                        APP_CONTEXT.remember_state("desktop_app_记事本", body)
+                        APP_CONTEXT.remember_state(
+                            "desktop_notepad_page",
+                            f"[记事本第 {page.get('page')}/{page.get('pages')} 页]\n"
+                            f"{page.get('content') or ''}",
+                        )
+                    else:
+                        snap = uia.backend().snapshot(hwnd, max_nodes=300, depth=12)
+                        lines = [ln for ln in (snap.get("text") or "").splitlines() if ln.strip()]
+                        if self._tree_meaningful(lines):
+                            body = "记事本窗口里现在能看到：\n" + "\n".join(
+                                self._readable_tree_lines(lines)
+                            )
+                            from core.apps import APP_CONTEXT
 
-                APP_CONTEXT.remember_state("desktop_app_记事本", body)
+                            APP_CONTEXT.remember_state("desktop_app_记事本", body)
+                # 记事本之外，游戏/Unity/自绘窗口 UIA 往往是空的；
+                # 用不抢焦点的抓帧 + 视觉模型把画面并入提示词。
+                self._observe_visual_window()
                 return
             state = self.worker_state()
             floats = [int(h) for h in (state.get("floating") or [])]
@@ -550,6 +555,93 @@ class DesktopPlugin(Plugin):
                 APP_CONTEXT.remember_state(f"desktop_app_{name}", body)
         except Exception:
             pass
+
+    def _observe_visual_window(self) -> None:
+        """把游戏/Unity/自绘窗口的画面转成文字，并入 APP_CONTEXT。
+
+        这类窗口 UIA 只有窗口标题，语言层看不到画面；这里用 PrintWindow 抓帧
+        （不抢焦点、不移动窗口），视觉模型只返回文字描述。同一窗口 20 秒内
+        不重复识别，避免每轮都调用视觉模型。
+        """
+        if not bool(config.get("desktop_allow_screenshot", False)):
+            return
+        # 动作层正在跑时，它每一步会自己截图；观察线程再截一次只会
+        # 抢同一个视觉接口、把单步拖慢。等任务结束再恢复背景观察。
+        with self._lock:
+            active_task = dict(self._task) if self._task else {}
+        if str(active_task.get("status") or "") in (
+            "queued", "running", "cancelling",
+        ):
+            return
+        try:
+            from core.cognition import is_cognitive_running
+            if not is_cognitive_running():
+                return
+        except Exception:
+            pass
+        # 这个方法也可能从认知事件循环里的 app_status() 被调用；
+        # 视觉模型是阻塞调用，不能在事件循环线程里跑。交给 DesktopObserver 线程。
+        try:
+            asyncio.get_running_loop()
+            return
+        except RuntimeError:
+            pass
+        now = time.time()
+        try:
+            items = uia.list_windows(only_titled=True)
+        except Exception:
+            return
+        candidates = []
+        for item in items:
+            hwnd = int(item.get("hwnd") or 0)
+            title = str(item.get("title") or "").strip()
+            cls = str(item.get("class") or "")
+            if not hwnd or not title or cls not in _VISUAL_WINDOW_CLASSES:
+                continue
+            if not item.get("visible"):
+                continue
+            lowered = title.lower()
+            if any(key in lowered for key in ("启动中", "launching", "loading", "steam")):
+                continue
+            rect = item.get("rect") or [0, 0, 0, 0]
+            width = int(rect[2]) - int(rect[0])
+            height = int(rect[3]) - int(rect[1])
+            if width < 200 or height < 200 or int(rect[0]) < -10000:
+                continue
+            if (hwnd, title) and now - self._visual_seen.get((hwnd, title), 0) < 20:
+                continue
+            candidates.append((width * height, item))
+        candidates.sort(key=lambda pair: pair[0], reverse=True)
+        for _area, item in candidates[:2]:
+            hwnd = int(item.get("hwnd") or 0)
+            title = str(item.get("title") or "").strip()
+            try:
+                snap = uia.backend().snapshot(hwnd, max_nodes=200, depth=8)
+                lines = [ln for ln in (snap.get("text") or "").splitlines() if ln.strip()]
+                if self._tree_meaningful(lines):
+                    # 有可读 UIA 的窗口交给正常观察逻辑，不额外截图。
+                    continue
+            except Exception:
+                pass
+            image = uia.capture_window_visible(hwnd)
+            if image is None or uia.image_blank(image):
+                continue
+            try:
+                text = asyncio.run(self._vision_describe(image, title))
+            except Exception:
+                text = ""
+            if not text:
+                continue
+            if text.startswith(("[图片识别失败", "[图片文件不存在")):
+                continue
+            from core.apps import APP_CONTEXT
+
+            APP_CONTEXT.remember_state(
+                f"desktop_app_{title}",
+                f"{title}窗口（截图识别）：\n{text}",
+            )
+            self._visual_seen[(hwnd, title)] = now
+            break
 
     def _ensure_overview_present(self) -> None:
         """认知循环启动/清空上下文后，把桌面概览补回去。"""
@@ -655,7 +747,9 @@ class DesktopPlugin(Plugin):
 
             from core.llm_interface import describe_image_from_path
 
-            path = Path(tempfile.gettempdir()) / f"nhy_window_{os.getpid()}.png"
+            path = Path(tempfile.gettempdir()) / (
+                f"nhy_window_{os.getpid()}_{time.time_ns()}.png"
+            )
             image.save(path)
             prompt = (
                 f"这是{name}的窗口截图。请用中文简要描述界面上能看到的内容和文字"
@@ -1033,15 +1127,21 @@ class DesktopPlugin(Plugin):
             return {"ok": False, "detail": "没有要交办的事"}
         with self._lock:
             cognition_stopped = self._cognition_stopped
-        if cognition_stopped:
-            try:
-                from core.cognition import is_cognitive_running
-                if is_cognitive_running():
-                    with self._lock:
-                        self._cognition_stopped = False
-                    cognition_stopped = False
-            except Exception:
-                pass
+        try:
+            from core.cognition import is_cognitive_running
+            running = is_cognitive_running()
+        except Exception:
+            running = None
+        if running is False:
+            # 认知循环已停（包括异常退出，未必走到 on_cognition_stop）：
+            # 电脑动作层不能继续接新任务。
+            with self._lock:
+                self._cognition_stopped = True
+            cognition_stopped = True
+        elif running is True and cognition_stopped:
+            with self._lock:
+                self._cognition_stopped = False
+            cognition_stopped = False
         if cognition_stopped:
             return {
                 "ok": False,
@@ -1124,18 +1224,24 @@ class DesktopPlugin(Plugin):
             ]
             normalized = DesktopRuntime._normalize_task(task)
             for text, _at in self._failed_tasks:
-                # 只拦“原样重交”；换个准确的名字/做法应该允许重试，
-                # 否则名字归一化修复后也会被 30 分钟失败记录挡住。
-                if DesktopRuntime._normalize_task(text) == normalized and not explicit_repeat:
+                # 不仅拦原样重交，也拦“换个说法但仍是同一件事”的连交。
+                # 用户明确说“再试一次”时 explicit_repeat 放行。
+                if not explicit_repeat and (
+                    DesktopRuntime._normalize_task(text) == normalized
+                    or _task_similar(text, task, threshold=0.55)
+                ):
                     return {
                         "ok": False,
                         "silent": True,
-                        "detail": "这件电脑任务刚才失败过，先别原样重交；"
+                        "detail": "这件电脑任务刚才失败过，先别重复交；"
                         "换个准确的目标名或做法。",
                     }
             if self._last_task_failure and not explicit_repeat:
                 last_text, last_at = self._last_task_failure
-                if last_text == task and time.time() - last_at < 30:
+                if (
+                    time.time() - last_at < 30
+                    and _task_similar(last_text, task, threshold=0.55)
+                ):
                     return {
                         "ok": False,
                         "silent": True,

@@ -88,7 +88,16 @@ def _extract_target(task: str, verbs: tuple) -> str:
     if not match:
         return ""
     text = match.group(1).strip(" 。.!！?？,，;；")
-    if any(marker in text for marker in ("并", "然后", "接着", "之后", "输入", "写", "搜索", "发给")):
+    # “看看窗口有没有打开，把结果告诉我”不是打开动作：
+    # 目标后面紧跟“把结果/告诉/是否”等，说明前面的动词只是被检查的对象。
+    text = re.split(r"[，,。；;]|并|然后|接着|之后", text, maxsplit=1)[0]
+    text = text.strip(" 。.!！?？,，;；")
+    if not text:
+        return ""
+    if any(marker in text for marker in (
+        "并", "然后", "接着", "之后", "输入", "写", "搜索", "发给",
+        "把结果", "告诉", "是否", "有没有", "在不在",
+    )):
         return ""
     return text
 

@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import html
 import json
 import os
@@ -93,12 +94,19 @@ _SYSTEM = """你是辉夜在电脑上的操作手，只负责动手，不负责�
 23. 关闭时出现标题含“确认关闭/确认”的弹窗，不要忽略；先看弹窗内容，任务确实要关就点“确定”，只是试探/不能关就点“取消”。选择要由当前任务决定。
 24. 只有【任务】明确要求“再做一次/再点一下/再翻一页/再发一次”时，才在该动作 JSON 里加 `"repeat_override": true`；其它情况不要加，重复动作会被动作阀拦下。
 25. 【上一步结果】里有 error_class 时按类型处理：stale_ref 先 snapshot；element_not_found/window_not_found 重新确认窗口；disabled 换控件或等待；timeout 等待后再看；dialog_open 先看弹窗内容再点确定/取消/不保存；permission_denied 直接 fail。
-26. 界面摘要显示“0 个可操作”或只有窗口标题时（Steam、游戏、自绘界面、CEF 空树），不要反复 snapshot 或盲点；用 {"action":"screenshot"} 获取当前窗口的文字描述后再决定。每个任务最多 3 次。
+26. 界面摘要显示“0 个可操作”或只有窗口标题时（Steam、游戏、自绘界面、CEF 空树），不要反复 snapshot 或盲点；用 {"action":"screenshot"} 获取当前窗口的网格截图和可点击元素。显式 screenshot 每个任务最多 3 次；UIA 空树时系统会自动补画面。
 27. 桌面图标优先用 click(id)（ListItem 支持 invoke）；不要用 click_at 猜图标坐标。桌面被全屏游戏挡住时，坐标点击会打到前台游戏。
 28. 动作后如果结果里出现“new_window/新窗口”，下一步先看新窗口摘要，不要继续点旧窗口；Steam 启动游戏可能慢，等窗口出现再操作。
 29. 打开 Steam 游戏时，优先直接 launch 桌面快捷方式或 steam:// 地址；任务说“打开/双击桌面上的 X”时系统会先尝试快捷方式，不要自己反复点图标。
 30. 启动前先看【本机目标清单】；任务名和清单名不完全一样也可以直接把任务里的名字交给 launch，系统会读取桌面/Steam/窗口清单做归一化和模糊匹配，不会直接按字面当程序名。
 31. launch 返回 pending/“启动中...”时不要 done；先 snapshot 或等待，等真正的目标窗口出现再继续。系统不会把“启动中...”当成成功。
+32. screenshot 返回 elements 时，每个元素已经带屏幕坐标 x/y 和网格 cell；直接 click_at 对应的 x/y，不要连续 screenshot。没有 elements 才按描述方位或键盘操作。
+33. 游戏标题/菜单无法点击时，可先 focus 窗口，再用 key 方向键/enter 选择；key 动作会先把目标窗口置前。
+34. 任务里的“这个/当前/它”指【当前窗口】；当前窗口已经打开时，不要 launch 其他程序，直接操作它。
+35. screenshot 即使没有点名按钮，也会返回一个“下一步最该点击”的元素；看到 elements 就直接 click_at，不要再返回 screenshot/snapshot。
+36. 连续两次 snapshot 没有新增控件时，必须改用 screenshot；screenshot 已经给出可点元素后，下一步必须是 click_at。
+37. 截图没有 elements、但描述里有对话/菜单/画面主体时，可以点击窗口中心或描述所指区域一次，再根据结果继续；不要无限观察。
+38. 【画面摘要】已经显示目标界面或目标内容（例如已进入游戏开场/对话）时，直接 done，不要为了“确认”再 screenshot。
 """
 
 
@@ -182,6 +190,834 @@ def _vision_for_window(hwnd: int, task: str = "", title: str = "") -> str:
     except Exception as exc:
         append_log(f"[电脑] 截图识别失败：{exc}")
         return ""
+    finally:
+        if path:
+            try:
+                Path(path).unlink()
+            except OSError:
+                pass
+
+
+_STRONG_BUTTON_HINTS = (
+    "New Game", "Load Game", "Start Game", "Options", "Settings", "Gallery",
+    "Exit", "开始游戏",
+)
+_WEAK_BUTTON_HINTS = (
+    "Continue", "Play", "继续", "设置", "退出", "确定", "取消",
+)
+_CLICK_VERB_RE = re.compile(r"(?:点击|点一下|点开|点|按下|按|选择|选|进入)\s*$")
+
+
+def _button_hint(text: str) -> str:
+    raw = str(text or "")
+    quoted = re.search(
+        r"(?:点击|点一下|点开|点|按下|按|选择|选|进入)\s*"
+        r"[「“\"']([^」”\"']{2,30})[」”\"']",
+        raw,
+    )
+    if quoted:
+        return quoted.group(1).strip()
+    lowered = raw.lower()
+    for name in sorted(_STRONG_BUTTON_HINTS, key=len, reverse=True):
+        if name.lower() in lowered:
+            return name
+    for name in sorted(_WEAK_BUTTON_HINTS, key=len, reverse=True):
+        index = lowered.find(name.lower())
+        if index < 0:
+            continue
+        # “继续玩”“设置一下”是普通动词，不是按钮；只有前面紧挨点击动词才算。
+        if _CLICK_VERB_RE.search(raw[max(0, index - 10):index]):
+            return name
+    return ""
+
+
+_DEICTIC_RE = re.compile(
+    r"(这个|该|当前|它|此|这款|本游戏|\b(?:this|current|it)\b)", re.IGNORECASE
+)
+_GAME_CLASS_HINTS = (
+    "unitywndclass", "sdl_app", "unrealwindow", "glfw", "windows_window",
+    "cryengine", "valve001", "launchunrealuwindowsclient",
+)
+_SHELL_CLASSES = {
+    "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd",
+}
+
+
+def _is_deictic_task(text: str) -> bool:
+    """任务是否用“这个/当前/它”指代已经打开的目标。"""
+    return bool(_DEICTIC_RE.search(str(text or "")))
+
+
+def _is_game_window(item: dict) -> bool:
+    """通用判断：游戏引擎窗口类，或可执行文件位于 Steam 游戏目录。"""
+    cls = str(item.get("class") or "").strip().lower()
+    if cls in _GAME_CLASS_HINTS:
+        return True
+    try:
+        path = uia.process_image(int(item.get("pid") or 0)).lower()
+    except Exception:
+        path = ""
+    return "\\steamapps\\common\\" in path or "/steamapps/common/" in path
+
+
+def _best_game_window() -> int:
+    """找当前最可能是“正在玩的游戏”的窗口：前台优先，其次面积最大。"""
+    try:
+        items = uia.list_windows(only_titled=True)
+    except Exception:
+        return 0
+    candidates = [
+        item for item in items
+        if item.get("visible")
+        and item.get("title")
+        and str(item.get("class") or "") not in _SHELL_CLASSES
+        and _is_game_window(item)
+    ]
+    if not candidates:
+        return 0
+    foreground = int(uia.foreground_window() or 0)
+    for item in candidates:
+        if int(item.get("hwnd") or 0) == foreground:
+            return foreground
+    candidates.sort(
+        key=lambda item: (
+            max(0, int((item.get("rect") or [0, 0, 0, 0])[2])
+                - int((item.get("rect") or [0, 0, 0, 0])[0]))
+            * max(0, int((item.get("rect") or [0, 0, 0, 0])[3])
+                  - int((item.get("rect") or [0, 0, 0, 0])[1]))
+        ),
+        reverse=True,
+    )
+    return int(candidates[0].get("hwnd") or 0)
+
+
+def _initial_task_window(task: str, context: str = "") -> int:
+    """任务开始时的目标窗口：点名窗口优先；“这个游戏/继续玩”绑定到已打开游戏。"""
+    hwnd = _task_window(task, context)
+    if hwnd:
+        return int(hwnd)
+    blob = f"{task} {context}".lower()
+    game_intent = any(key in blob for key in ("游戏", "玩"))
+    if _is_deictic_task(task) or game_intent:
+        game = _best_game_window()
+        if game:
+            return game
+        # 说的是游戏但当前没有游戏窗口：不要回退到前台（可能正是终端或 ZCode），
+        # 交给动作层先去启动/确认目标。
+        if game_intent:
+            return 0
+    if _is_deictic_task(task):
+        foreground = int(uia.foreground_window() or 0)
+        if foreground:
+            try:
+                item = next(
+                    (
+                        row for row in uia.list_windows(only_titled=True)
+                        if int(row.get("hwnd") or 0) == foreground
+                    ),
+                    {},
+                )
+                cls = str(item.get("class") or "")
+                title = str(item.get("title") or "")
+            except Exception:
+                cls, title = "", ""
+            if title and cls not in _SHELL_CLASSES:
+                return foreground
+    return 0
+
+
+def _explicit_repeat_task(task: str) -> bool:
+    """任务本身是否明确要求重复；模型不能自己给 repeat_override 开口子。"""
+    return bool(re.search(
+        r"(再|重新|继续|又|强制).{0,8}(打开|启动|试|做|发|点|翻|来|看|玩)"
+        r"|再来一次|再试一次|重新来|继续点|继续玩|接着玩",
+        str(task or ""),
+    ))
+
+
+def _visual_mode_needed(snap: dict, prompt_text: str, hwnd: int) -> bool:
+    """何时进入“每步截图回传”：非桌面/任务栏，且 UIA 可操作项为 0 或文本过少。"""
+    if not hwnd:
+        return False
+    try:
+        item = next(
+            (
+                row for row in uia.list_windows(only_titled=True)
+                if int(row.get("hwnd") or 0) == int(hwnd)
+            ),
+            {},
+        )
+        if not item or not item.get("visible"):
+            return False
+        if str(item.get("class") or "") in _SHELL_CLASSES:
+            return False
+        rect = item.get("rect") or [0, 0, 0, 0]
+        if int(rect[2]) - int(rect[0]) < 200 or int(rect[3]) - int(rect[1]) < 150:
+            return False
+    except Exception:
+        pass
+    if "[控件] 0 个可操作" in str(prompt_text or ""):
+        return True
+    try:
+        elements = snap.get("elements") or []
+        text = str(snap.get("text") or "").strip()
+    except Exception:
+        return False
+    threshold = max(20, _cfg_int("desktop_visual_text_threshold", 120))
+    return not elements and len(text) < threshold
+
+
+def _should_skip_deictic_launch(task: str, name: str, window: int) -> bool:
+    """当前窗口已经代表“这个/当前”时，不允许再启动别的程序。"""
+    if not window or not _is_deictic_task(task):
+        return False
+    explicit = str(name or "").strip().lower()
+    if explicit in ("这个", "这个游戏", "当前", "当前游戏", "它", "this", "it"):
+        return True
+    if explicit and explicit in str(task or "").lower():
+        return False
+    return True
+
+
+_CELL_RE = re.compile(r"([A-L])\s*([1-8])", re.IGNORECASE)
+_PIXEL_RE = re.compile(r"(\d{1,4})\s*[,，]\s*(\d{1,4})")
+_LIST_INTENT_RE = re.compile(
+    r"(?:有哪些|列出|列一下|看看|查看|识别).{0,10}"
+    r"(?:按钮|选项|菜单|控件|图标)"
+    r"|(?:按钮|选项|菜单|控件|图标).{0,6}(?:有哪些|列表)"
+)
+
+
+def _cells_in_text(text: str) -> list:
+    cells = []
+    for match in _CELL_RE.finditer(str(text or "")):
+        cell = match.group(1).upper() + match.group(2)
+        if cell not in cells:
+            cells.append(cell)
+    return cells
+
+
+def _pixel_in_text(text: str, width: int, height: int):
+    for match in _PIXEL_RE.finditer(str(text or "")):
+        try:
+            x, y = int(match.group(1)), int(match.group(2))
+        except ValueError:
+            continue
+        if 0 <= x < int(width) and 0 <= y < int(height):
+            return x, y
+    return None
+
+
+def _point_label(text: str) -> str:
+    for raw_line in str(text or "").splitlines():
+        line = raw_line.strip(" \t-•*·>\"'“”")
+        if not line or line.upper() == "NONE":
+            continue
+        cleaned = _PIXEL_RE.sub(" ", line)
+        cleaned = _CELL_RE.sub(" ", cleaned)
+        cleaned = cleaned.strip(" \t-•*·>|｜:：,，\"'“”")
+        if 1 < len(cleaned) <= 40:
+            return cleaned
+    return ""
+
+
+_VISUAL_MARKER_RE = re.compile(
+    r"^\s*(POINT|CELL|LABEL|TEXT|SUMMARY)\s*[:：]\s*(.*)$",
+    re.IGNORECASE,
+)
+
+
+def _visual_markers(text: str) -> dict:
+    """解析 POINT/CELL/LABEL/TEXT/SUMMARY 结构化回传；兼容多行正文。"""
+    values = {}
+    current = ""
+    for raw_line in str(text or "").splitlines():
+        match = _VISUAL_MARKER_RE.match(raw_line)
+        if match:
+            current = match.group(1).upper()
+            values[current] = match.group(2).strip()
+            continue
+        if current and raw_line.strip():
+            values[current] = (
+                str(values.get(current) or "") + "\n" + raw_line.strip()
+            ).strip()
+    return values
+
+
+def _clean_reading(text: str) -> str:
+    value = str(text or "").strip()
+    if value.upper() in ("NONE", "无", "（无）", "没有"):
+        return ""
+    return value[:800]
+
+
+def _combined_lines(text: str) -> list:
+    """去掉“第一行/POINT:”等前缀，保留模型按行返回的字段。"""
+    lines = []
+    for raw in str(text or "").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        line = re.sub(
+            r"^(第[一二三四五六七八]行|POINT|CELL|LABEL|TEXT|SUMMARY)"
+            r"\s*[:：]\s*",
+            "", line, flags=re.IGNORECASE,
+        )
+        line = re.sub(r"^\d+[.、)]\s*", "", line)
+        if line:
+            lines.append(line.strip())
+    return lines
+
+
+def _reading_from_reply(text: str, hint: str = "") -> dict:
+    markers = _visual_markers(text)
+    reading = _clean_reading(markers.get("TEXT", ""))
+    summary = str(markers.get("SUMMARY") or "").strip()
+    if reading or summary:
+        return {"reading_text": reading, "scene_summary": summary}
+    lines = _combined_lines(text)
+    offset = 2 if hint else 3
+    if len(lines) > offset:
+        reading = _clean_reading(lines[offset])
+    if len(lines) > offset + 1:
+        summary = lines[offset + 1].strip()
+    elif not summary and len(lines) > offset:
+        summary = lines[offset].strip()
+    if not reading and not summary:
+        # 模型经常把字段压成一行；把坐标/格子描述去掉，剩余部分当页面文字。
+        cleaned = _PIXEL_RE.sub(" ", text)
+        cleaned = re.sub(
+            r"第?\s*\d+\s*列\s*第?\s*\d+\s*行"
+            r"(?:\s*[（(][^）)]*[）)])?",
+            " ", cleaned,
+        )
+        cleaned = _CELL_RE.sub(" ", cleaned)
+        cleaned = cleaned.strip(" \t-•*·>|｜:：,，\"'“”")
+        if len(cleaned) > 1:
+            reading = _clean_reading(cleaned)
+            summary = cleaned[:120]
+    return {"reading_text": reading, "scene_summary": summary}
+
+
+def _description_from_text(text: str) -> str:
+    match = re.search(r"\{[\s\S]*\}", str(text or ""))
+    if match:
+        try:
+            data = json.loads(match.group(0))
+            if isinstance(data, dict) and str(data.get("description") or "").strip():
+                return str(data["description"]).strip()
+        except (TypeError, ValueError):
+            pass
+    return str(text or "").strip()
+
+
+def _elements_from_text(text: str) -> list:
+    """兼容视觉模型主动返回 JSON 或“名称 | 格子”的旧格式。"""
+    elements = []
+    match = re.search(r"\{[\s\S]*\}", str(text or ""))
+    if match:
+        try:
+            data = json.loads(match.group(0))
+            if isinstance(data, dict) and isinstance(data.get("elements"), list):
+                elements = [item for item in data["elements"] if isinstance(item, dict)]
+                if elements:
+                    return elements
+        except (TypeError, ValueError):
+            pass
+    for raw_line in str(text or "").splitlines():
+        line = raw_line.strip(" \t-•*·>")
+        if not line:
+            continue
+        if re.match(r"^(POINT|CELL|LABEL|TEXT|SUMMARY)\s*[:：]", line, re.I):
+            continue
+        named = list(re.finditer(
+            r"([^|｜:：]{1,60})[|｜:：]\s*([A-L])\s*([1-8])", line
+        ))
+        if not named:
+            named = list(re.finditer(
+                r"([A-Za-z0-9\u4e00-\u9fff][^\n|｜:：]{1,50}?)"
+                r"\s*(?:在|位于|格子|cell)\s*([A-L])\s*([1-8])",
+                line, re.IGNORECASE,
+            ))
+        for item_match in named:
+            name = item_match.group(1).strip(" \t-•*·>\"'“”")
+            if not name or len(name) > 40:
+                continue
+            cell = item_match.group(2) + item_match.group(3)
+            if any(
+                existing.get("name") == name and existing.get("cell") == cell
+                for existing in elements
+            ):
+                continue
+            elements.append({"name": name, "cell": cell})
+    return elements
+
+
+def _cell_relative(cell: str, cols: int = 12, rows: int = 8):
+    match = re.match(r"([A-L])\s*([1-8])", str(cell or "").upper())
+    if not match:
+        return None
+    column = ord(match.group(1)) - 65
+    row = int(match.group(2)) - 1
+    return (column + 0.5) / cols, (row + 0.5) / rows
+
+
+def _refine_in_cells(image, cells: list, hint: str, task: str,
+                     cols: int = 12, rows: int = 8):
+    """格内再截图：第一轮只给出格子时，裁出该区域再问一次精确中心。
+
+    这是逼近按钮的下策：慢，但比直接用格子中心准，尤其按钮压在格线上时。
+    返回裁剪图坐标系换算回的 (x, y) 像素坐标；失败返回 None。
+    """
+    indexes = []
+    for cell in cells or []:
+        match = re.match(r"([A-L])\s*([1-8])", str(cell or "").upper())
+        if match:
+            indexes.append((ord(match.group(1)) - 65, int(match.group(2)) - 1))
+    if not indexes or image is None:
+        return None
+    width, height = image.size
+    cell_w, cell_h = width / float(cols), height / float(rows)
+    min_col = min(item[0] for item in indexes)
+    max_col = max(item[0] for item in indexes)
+    min_row = min(item[1] for item in indexes)
+    max_row = max(item[1] for item in indexes)
+    # 外扩半格：按钮中心在格线上时，两张格子各裁一部分，避免裁掉按钮。
+    left = max(0, int((min_col - 0.5) * cell_w))
+    top = max(0, int((min_row - 0.5) * cell_h))
+    right = min(width, int((max_col + 1.5) * cell_w))
+    bottom = min(height, int((max_row + 1.5) * cell_h))
+    if right - left < 40 or bottom - top < 40:
+        return None
+    crop = image.crop((left, top, right, bottom))
+    crop_w, crop_h = crop.size
+    temp = Path(tempfile.gettempdir()) / (
+        f"nhy_crop_{os.getpid()}_{time.time_ns()}.png"
+    )
+    try:
+        crop.save(temp)
+        from core.llm_interface import describe_image_from_path
+
+        target = hint or "下一步应该点击的位置"
+        prompt = (
+            f"这是从窗口截图裁出的局部图（{crop_w}x{crop_h} 像素）。"
+            f"任务：「{task}」。\n"
+            f"要找的是「{target}」。\n"
+            "第一行只输出它中心在这张局部图中的像素坐标，格式 x,y"
+            "（例如 80,45）；第二行只输出 3x3 网格中的格子"
+            "（列 A-C，行 1-3，例如 B2）。不要描述画面，不要解释。"
+        )
+        text = _run_coro_sync(
+            describe_image_from_path(
+                str(temp), prompt=prompt, max_tokens=1600,
+                full=True, timeout=90.0,
+            )
+        )
+        text = str(text or "").strip()
+        point = _pixel_in_text(text, crop_w, crop_h)
+        if point:
+            return left + point[0], top + point[1]
+        cell_match = re.search(r"([A-C])\s*([1-3])", text, re.IGNORECASE)
+        if cell_match:
+            column = ord(cell_match.group(1).upper()) - 65
+            row = int(cell_match.group(2)) - 1
+            return (
+                left + int((column + 0.5) * crop_w / 3.0),
+                top + int((row + 0.5) * crop_h / 3.0),
+            )
+    except Exception as exc:
+        append_log(f"[电脑] 格内细分失败：{exc}")
+    finally:
+        try:
+            temp.unlink()
+        except OSError:
+            pass
+    return None
+
+
+def _screen_token(image) -> str:
+    """画面指纹：UIA 空树时用来判断点击后画面到底有没有变化。"""
+    try:
+        small = image.convert("L").resize((32, 18))
+        return hashlib.sha1(small.tobytes()).hexdigest()[:16]
+    except Exception:
+        return ""
+
+
+def _publish_visual_reading(hwnd: int, info: dict) -> None:
+    """把一步截图解读回传认知循环；动作层不等待、不读取返回。"""
+    if not isinstance(info, dict):
+        return
+    text = str(info.get("reading_text") or "").strip()
+    summary = str(info.get("scene_summary") or "").strip()
+    if not text and not summary:
+        return
+    try:
+        from core.apps import APP_CONTEXT
+
+        title = uia.window_title(int(hwnd or 0)) or "可视窗口"
+        APP_CONTEXT.remember_visual(title, text, summary)
+        TRACE.event(
+            "visual_reading", hwnd=int(hwnd or 0),
+            chars=len(text), summary_chars=len(summary),
+        )
+    except Exception as exc:
+        append_log(f"[电脑] 回传画面解读失败：{exc}")
+
+
+def _read_visual_text(image, task: str, title: str) -> dict:
+    """单独读画面文字：只抄录 + 一句摘要，不找坐标，避免拖慢点击。"""
+    if image is None:
+        return {"reading_text": "", "scene_summary": ""}
+    temp = Path(tempfile.gettempdir()) / (
+        f"nhy_read_{os.getpid()}_{time.time_ns()}.png"
+    )
+    try:
+        image.save(temp)
+        from core.llm_interface import describe_image_from_path
+
+        prompt = (
+            f"这是窗口截图（{title or '目标窗口'}），任务背景：「{task}」。\n"
+            "请逐字抄录画面里所有可读文字（对白、字幕、按钮、菜单），"
+            "保持原顺序，不要漏掉正文。\n"
+            "最后单独一行写：SUMMARY: 一句话描述画面（谁、在哪里、发生了什么）。\n"
+            "不要解释，不要输出坐标。"
+        )
+        text = _run_coro_sync(
+            describe_image_from_path(
+                str(temp), prompt=prompt, max_chars=800,
+                max_tokens=800, timeout=25.0,
+            )
+        )
+        text = str(text or "").strip()
+        if not text or text.startswith(("[图片识别失败", "[图片文件不存在")):
+            return {"reading_text": "", "scene_summary": ""}
+        summary = ""
+        match = re.search(
+            r"(?is)\bSUMMARY\s*[:：]\s*(.+?)\s*$", text,
+        )
+        if match:
+            summary = match.group(1).strip()
+            text = text[:match.start()].strip()
+        text = re.sub(r"(?im)^\s*TEXT\s*[:：]\s*", "", text).strip()
+        return {
+            "reading_text": _clean_reading(text),
+            "scene_summary": summary[:300],
+        }
+    except Exception as exc:
+        append_log(f"[电脑] 画面文字读取失败：{exc}")
+        return {"reading_text": "", "scene_summary": ""}
+    finally:
+        try:
+            temp.unlink()
+        except OSError:
+            pass
+
+
+def _vision_elements_for_window(hwnd: int, task: str = "", title: str = "",
+                                 with_reading: bool = False) -> dict:
+    """截图叠加网格，让视觉模型直接返回可点击元素和屏幕坐标。
+
+    只返回文字描述时，动作模型知道“New Game 在左下”，但不知道点哪里；
+    这里把 8x8 网格和元素单元格一起返回，动作层可以直接 click_at。
+    """
+    hwnd = int(hwnd or 0)
+    screen_token = ""
+    if not hwnd or not uia.window_exists(hwnd):
+        return {
+            "description": "", "elements": [], "screen_token": "",
+            "reading_text": "", "scene_summary": "",
+        }
+    path = ""
+    try:
+        try:
+            from . import input as desktop_input
+
+            desktop_input.focus_window(hwnd)
+            time.sleep(0.25)
+        except Exception:
+            pass
+        image = uia.capture_window_visible(hwnd)
+        if image is None or uia.image_blank(image):
+            return {
+                "description": "", "elements": [], "screen_token": "",
+                "reading_text": "", "scene_summary": "",
+            }
+
+        from PIL import ImageDraw, ImageFont
+
+        # 大屏截图先缩到 1280 宽：视觉模型响应更快，网格相对坐标不变。
+        if image.width > 1280:
+            image.thumbnail((1280, 1280))
+
+        cols, rows = 12, 8
+        width, height = image.size
+        clean_image = image.copy()
+        screen_token = _screen_token(clean_image)
+        draw = ImageDraw.Draw(image)
+        color = (0, 255, 255)
+        try:
+            font = ImageFont.truetype(
+                "arial.ttf", max(16, int(height / 55))
+            )
+        except Exception:
+            font = ImageFont.load_default()
+        for index in range(cols + 1):
+            x = int(width * index / cols)
+            draw.line([(x, 0), (x, height)], fill=color, width=2)
+        for index in range(rows + 1):
+            y = int(height * index / rows)
+            draw.line([(0, y), (width, y)], fill=color, width=2)
+        for index in range(cols):
+            x = int(width * index / cols) + 4
+            draw.text((x, 4), chr(65 + index), fill=color, font=font)
+        for index in range(rows):
+            y = int(height * index / rows) + 4
+            draw.text((4, y), str(index + 1), fill=color, font=font)
+
+        temp = Path(tempfile.gettempdir()) / (
+            f"nhy_grid_{os.getpid()}_{time.time_ns()}.png"
+        )
+        image.save(temp)
+        path = str(temp)
+
+        from core.llm_interface import describe_image_from_path
+
+        hint = _button_hint(f"{task} {title}")
+        data = {}
+        raw_elements = []
+        reading_text = ""
+        scene_summary = ""
+        if hint:
+            # 只问坐标：游戏菜单上文字提取会让模型返回空，点击优先。
+            prompt = (
+                "这是窗口截图，图上叠加了 12x8 网格：列 A-L 从左到右，"
+                "行 1-8 从上到下。\n"
+                f"任务要找的按钮是「{hint}」。\n"
+                "第一行只输出这个按钮中心在图片中的像素坐标，格式 x,y"
+                "（例如 250,640）；第二行只输出它所在的格子（例如 C7）。"
+                "如果按钮压在格线上，第二行可以写多个格子，例如 C7,C8。"
+                "不要描述画面，不要解释。"
+            )
+            text = _run_coro_sync(
+                describe_image_from_path(
+                    path, prompt=prompt, max_tokens=1600,
+                    full=True, timeout=90.0,
+                )
+            )
+            text = str(text or "").strip()
+            cells = _cells_in_text(text)
+            point = _pixel_in_text(text, width, height)
+            if point is None and cells:
+                refined = _refine_in_cells(
+                    clean_image, cells, hint, task, cols, rows,
+                )
+                if refined:
+                    point = refined
+            if point is not None:
+                pixel_x, pixel_y = point
+                column = min(cols - 1, max(0, int(pixel_x * cols / width)))
+                row = min(rows - 1, max(0, int(pixel_y * rows / height)))
+                cell = chr(65 + column) + str(row + 1)
+                raw_elements = [{
+                    "name": hint, "cell": cell,
+                    "x": pixel_x / float(width),
+                    "y": pixel_y / float(height),
+                }]
+                data = {"description": f"{hint} 在网格 {cell}"}
+            elif cells:
+                cell = cells[0]
+                raw_elements = [{"name": hint, "cell": cell}]
+                data = {"description": f"{hint} 在网格 {cell}"}
+            else:
+                data = {
+                    "description": scene_summary
+                    or f"{hint} 没有在画面中定位到"
+                }
+        else:
+            # 没有明确按钮名时，默认只问“下一步最该点哪里”。
+            # 但任务本身要求列按钮时，仍返回多个“名称 | 格子”，避免只给一个点。
+            if _LIST_INTENT_RE.search(task):
+                prompt = (
+                    f"这是电脑任务「{task}」的当前窗口截图"
+                    f"（{title or '目标窗口'}）。图上叠加了 12x8 网格："
+                    "列 A-L 从左到右，行 1-8 从上到下。\n"
+                    "请逐行列出画面里可以点击的按钮、菜单项、图标或选项，"
+                    "格式为：\n名称 | 格子\n例如：New Game | C7\n"
+                    "按钮压在格线上时可以写多个格子，例如 C7,C8。"
+                    "只列看到的，不确定的不要列；不要输出 JSON，不要解释。"
+                )
+            else:
+                prompt = (
+                    f"这是当前窗口截图，任务：「{task}」。"
+                    "图上叠加了 12x8 网格：列 A-L 从左到右，行 1-8 从上到下。\n"
+                    "请找出下一步最该点击的一个按钮、选项或互动位置。\n"
+                    "第一行只输出中心像素坐标，格式 x,y（例如 640,700）；"
+                    "第二行只输出格子（例如 F8；压在格线上可以写 F8,F9）；"
+                    "第三行只输出名称或作用（例如 推进对话）。\n"
+                    "如果任务要求继续/推进/玩，优先选能推进流程的主区域"
+                    "（对话、画面中央、下一步/继续），不要选设置、菜单或装饰性图标。\n"
+                    "如果画面上没有可点击位置，第一行只输出 NONE。"
+                    "不要描述整张图，不要解释。"
+                )
+            text = _run_coro_sync(
+                describe_image_from_path(
+                    path, prompt=prompt, max_tokens=1600,
+                    full=True, timeout=90.0,
+                )
+            )
+            text = str(text or "").strip()
+            markers = _visual_markers(text)
+            legacy_elements = _elements_from_text(text)
+            if legacy_elements:
+                raw_elements = legacy_elements
+                if markers:
+                    data = {
+                        "description": scene_summary
+                        or f"识别到 {len(legacy_elements)} 个可点击项"
+                    }
+                else:
+                    data = {"description": _description_from_text(text)}
+            else:
+                points = (
+                    _pixel_in_text(markers.get("POINT", ""), width, height)
+                    or _pixel_in_text(text, width, height)
+                )
+                cells = _cells_in_text(markers.get("CELL", "")) or _cells_in_text(text)
+                label = (
+                    str(markers.get("LABEL") or "").strip()
+                    or _point_label(text)
+                )
+                if points is None and cells:
+                    refined = _refine_in_cells(
+                        clean_image, cells, label, task, cols, rows,
+                    )
+                    if refined:
+                        points = refined
+                if points is not None:
+                    pixel_x, pixel_y = points
+                    column = min(cols - 1, max(0, int(pixel_x * cols / width)))
+                    row = min(rows - 1, max(0, int(pixel_y * rows / height)))
+                    cell = chr(65 + column) + str(row + 1)
+                    name = label or "下一步"
+                    raw_elements = [{
+                        "name": name, "cell": cell,
+                        "x": pixel_x / float(width),
+                        "y": pixel_y / float(height),
+                    }]
+                    data = {"description": f"最该点击：{name} 在网格 {cell}"}
+                elif cells:
+                    name = label or "下一步"
+                    raw_elements = [{"name": name, "cell": cells[0]}]
+                    data = {"description": f"最该点击：{name} 在网格 {cells[0]}"}
+                else:
+                    data = {
+                        "description": scene_summary
+                        or label
+                        or "已截图，但没有找到可点击位置"
+                    }
+        if not text or text.startswith(("[图片识别失败", "[图片文件不存在")):
+            # 网格图偶尔会让视觉模型返回空；退回普通描述，
+            # 至少让 screenshot 不是“失败”，动作模型还能用键盘兜底。
+            fallback = _vision_for_window(hwnd, task, title)
+            fallback = str(fallback or "").strip()
+            return {
+                "description": fallback,
+                "elements": [],
+                "screen_token": screen_token,
+                "reading_text": "",
+                "scene_summary": fallback,
+            }
+
+        match = re.search(r"\{[\s\S]*\}", text)
+        if match and not raw_elements:
+            try:
+                data = json.loads(match.group(0))
+            except (TypeError, ValueError):
+                data = {}
+        raw_elements = raw_elements or data.get("elements") or []
+        if not raw_elements:
+            # 兼容“名称 | C7”和“New Game 在 C7”两种自然语言输出。
+            for line in text.splitlines():
+                line = line.strip(" \t-•*·>")
+                if not line:
+                    continue
+                item_match = re.search(
+                    r"([^|｜:：]{1,60})[|｜:：]\s*([A-L])\s*([1-8])", line
+                )
+                if not item_match:
+                    item_match = re.search(
+                        r"([A-Za-z0-9\u4e00-\u9fff][^\n|｜:：]{1,50}?)"
+                        r"\s*(?:在|位于|格子|cell)\s*([A-L])\s*([1-8])",
+                        line, re.IGNORECASE,
+                    )
+                if not item_match:
+                    continue
+                name = item_match.group(1).strip(" \t-•*·>\"'“”")
+                if not name or len(name) > 40:
+                    continue
+                raw_elements.append({
+                    "name": name,
+                    "cell": item_match.group(2) + item_match.group(3),
+                })
+        description = str(data.get("description") or text).strip()
+        left, top, right, bottom = uia.window_rect(hwnd)
+        elements = []
+        for item in raw_elements:
+            if not isinstance(item, dict):
+                continue
+            cell = str(item.get("cell") or "").strip().upper()
+            cell_match = re.match(r"([A-L])\s*([1-8])", cell)
+            relative_x = None
+            relative_y = None
+            try:
+                if item.get("x") is not None and item.get("y") is not None:
+                    relative_x = max(0.0, min(1.0, float(item.get("x"))))
+                    relative_y = max(0.0, min(1.0, float(item.get("y"))))
+            except (TypeError, ValueError):
+                relative_x = None
+                relative_y = None
+            if cell_match and relative_x is None:
+                column = ord(cell_match.group(1)) - 65
+                row = int(cell_match.group(2)) - 1
+                relative_x = (column + 0.5) / cols
+                relative_y = (row + 0.5) / rows
+            if relative_x is None or relative_y is None:
+                continue
+            if not cell:
+                column = min(cols - 1, max(0, int(relative_x * cols)))
+                row = min(rows - 1, max(0, int(relative_y * rows)))
+                cell = chr(65 + column) + str(row + 1)
+            elements.append({
+                "name": str(item.get("name") or ""),
+                "cell": cell,
+                "x": int(left + relative_x * (right - left)),
+                "y": int(top + relative_y * (bottom - top)),
+            })
+        if hint and elements:
+            first = elements[0]
+            grid = f"，格子 {first.get('cell')}" if first.get("cell") else ""
+            description = (
+                f"{hint} 在屏幕 ({first.get('x')},{first.get('y')}){grid}"
+            )
+        if with_reading:
+            # 坐标请求完成后再读页面文字，串行执行，避免两个视觉请求抢接口。
+            reading = _read_visual_text(clean_image, task, title)
+            reading_text = reading.get("reading_text") or ""
+            scene_summary = reading.get("scene_summary") or ""
+        return {
+            "description": description,
+            "elements": elements,
+            "screen_token": screen_token,
+            "reading_text": reading_text,
+            "scene_summary": scene_summary,
+        }
+    except Exception as exc:
+        append_log(f"[电脑] 网格截图识别失败：{exc}")
+        return {
+            "description": "", "elements": [], "screen_token": screen_token,
+            "reading_text": "", "scene_summary": "",
+        }
     finally:
         if path:
             try:
@@ -638,8 +1474,6 @@ def _execute(plugin, backend: uia.UiaBackend, action: dict, window: int = 0,
     # 坐标动作必须先把目标窗口置前；否则全屏游戏/别的窗口会把点击吃掉。
     if kind in ("click_at", "type_at", "drag", "scroll_at", "move") and window:
         try:
-            from . import input as desktop_input
-
             if int(uia.foreground_window() or 0) != int(window):
                 desktop_input.focus_window(int(window))
                 time.sleep(0.15)
@@ -658,30 +1492,53 @@ def _execute(plugin, backend: uia.UiaBackend, action: dict, window: int = 0,
                 "error": "本任务的截图次数已经用完，改用现有文字/坐标判断",
                 "error_class": "permission_denied",
             }
-        hwnd = int(window or 0) or int(uia.foreground_window() or 0)
+        hwnd = int(window or 0)
+        if not hwnd:
+            prefer_text = str(prefer or "").lower()
+            if _is_deictic_task(prefer_text) or any(
+                key in prefer_text for key in ("游戏", "玩")
+            ):
+                hwnd = _best_game_window()
+            hwnd = hwnd or int(uia.foreground_window() or 0)
         if not hwnd:
             return {"ok": False, "error": "没有可截图的窗口"}
         if shot_state is not None:
             shot_state["left"] = int(shot_state.get("left", 0)) - 1
         title = uia.window_title(hwnd)
-        desc = _vision_for_window(
+        # reason 可能只是“看看界面”，不能让它盖掉任务里的按钮名；
+        # 两段一起交给 _button_hint，自然语言里的 New Game / 开始游戏 才能触发定向提问。
+        hint_text = f"{action.get('reason') or ''} {prefer or ''}".strip()
+        info = _vision_elements_for_window(
             hwnd,
-            str(action.get("reason") or prefer or "当前任务"),
+            hint_text or "当前任务",
             title,
+            with_reading=False,
         )
-        if not desc:
+        desc = str(info.get("description") or "")
+        elements = info.get("elements") or []
+        if not desc and not elements:
             return {
                 "ok": False,
                 "hwnd": hwnd,
                 "error": "截图识别没有返回内容",
                 "error_class": "vision_failed",
             }
+        detail = desc
+        if elements:
+            detail += "；可点击元素：" + "、".join(
+                f"{item.get('name')}({item.get('x')},{item.get('y')})"
+                for item in elements[:8]
+            )
         return {
             "ok": True,
             "hwnd": hwnd,
             "title": title,
             "description": desc,
-            "detail": desc[:800],
+            "elements": elements,
+            "screen_token": info.get("screen_token") or "",
+            "reading_text": info.get("reading_text") or "",
+            "scene_summary": info.get("scene_summary") or "",
+            "detail": detail[:1000],
             "via": "screenshot",
         }
     if kind == "launch":
@@ -1267,6 +2124,13 @@ def _valve_target(backend, action: dict, registry=None) -> str:
         except Exception:
             pass
         return ref
+    if action.get("x") is not None or action.get("y") is not None:
+        try:
+            return f"point:{int(action.get('x') or 0)},{int(action.get('y') or 0)}"
+        except (TypeError, ValueError):
+            return f"point:{action.get('x')},{action.get('y')}"
+    if action.get("from") or action.get("to"):
+        return f"drag:{action.get('from')}->{action.get('to')}"
     for key in ("name", "text", "url", "keys", "direction", "app_id", "id", "conversation"):
         value = action.get(key)
         if value:
@@ -1313,8 +2177,14 @@ def run_task(plugin, task: str, context: str = "", goal_id: str = "",
     )
     profile = plugin.action_llm()
     started = time.time()
-    shot_state = {"left": max(0, _cfg_int("desktop_screenshot_budget", 3))}
-    auto_vision_done = set()
+    shot_state = {
+        "left": max(0, _cfg_int("desktop_screenshot_budget", 3)),
+        # UIA 空树的可视窗口每步都要看画面；自动截图单独给预算，
+        # 不占用模型显式 screenshot 的 3 次，否则游戏/Unity 走两步就瞎了。
+        "auto_left": max(0, _cfg_int("desktop_auto_vision_budget", 8)),
+    }
+    auto_vision_at = {}
+    vision_state = ""
     try:
         baseline_windows = {
             int(item["hwnd"]) for item in uia.list_windows(only_titled=True)
@@ -1377,7 +2247,7 @@ def run_task(plugin, task: str, context: str = "", goal_id: str = "",
     worker = plugin.worker_state()
     window: Optional[int] = int(worker.get("last_hwnd") or 0) if worker else None
     if not window:
-        window = int(_task_window(task, context) or 0) or None
+        window = int(_initial_task_window(task, context) or 0) or None
     if "控制面板" in f"{task} {context}" or "32123" in f"{task} {context}":
         panel_hint = (
             f"辉夜网页控制面板地址：{_panel_url()}；"
@@ -1562,36 +2432,63 @@ def run_task(plugin, task: str, context: str = "", goal_id: str = "",
         if not digest_snap.get("elements"):
             digest_snap["text"] = _compact_browser_web(raw_text)
         prompt_text = build_digest(digest_snap, registry, max_chars=7000)
-        # UIA 完全读不到（Steam/游戏/自绘界面）时，先自动补一张截图识别，
-        # 让动作模型至少“看得见”窗口，而不是连续 snapshot 空树。
+        window_note = ""
+        if window:
+            try:
+                current_title = uia.window_title(int(window))
+            except Exception:
+                current_title = ""
+            window_note = (
+                f"【当前窗口】{current_title or '未命名'}（hwnd {int(window)}）。"
+                "任务里的“这个/当前/它”指这个窗口；它已经打开时不要 launch 其他程序。"
+            )
+        # 可视模式：UIA 可操作项为 0 或文本过少时，每步自动抓图。
+        # 点击位置给动作层推进；完整文字和画面描述另走 APP_CONTEXT 回认知层。
         if (
             window
-            and "[控件] 0 个可操作" in prompt_text
-            and int(window) not in auto_vision_done
-            and shot_state["left"] > 0
+            and _visual_mode_needed(snap, prompt_text, int(window))
+            and int(auto_vision_at.get(int(window), -1)) < step
+            and int(shot_state.get("auto_left", 0)) > 0
             and bool(config.get("desktop_allow_screenshot", False))
         ):
-            desc = _vision_for_window(
-                int(window), task, uia.window_title(int(window))
+            info = _vision_elements_for_window(
+                int(window), task, uia.window_title(int(window)),
+                with_reading=True,
             )
-            if desc:
-                auto_vision_done.add(int(window))
-                shot_state["left"] -= 1
+            desc = str(info.get("description") or "")
+            elements = info.get("elements") or []
+            reading = str(info.get("reading_text") or "")
+            summary = str(info.get("scene_summary") or "")
+            if desc or elements or reading or summary:
+                auto_vision_at[int(window)] = step
+                vision_state = str(info.get("screen_token") or vision_state)
+                shot_state["auto_left"] = int(shot_state.get("auto_left", 0)) - 1
+                _publish_visual_reading(int(window), info)
                 prompt_text += (
-                    "\n\n【截图识别（UIA 没有可操作控件，自动补）】\n" + desc
+                    "\n\n【截图识别（UIA 没有可操作控件，自动补）】\n"
+                    + (desc or "（已截图，但没有文字描述）")
                 )
+                if elements:
+                    prompt_text += "\n可点击元素（可直接 click_at）：" + "、".join(
+                        f"{item.get('name')}({item.get('x')},{item.get('y')})"
+                        for item in elements[:10]
+                    )
+                if summary:
+                    prompt_text += f"\n画面摘要：{summary[:200]}"
                 TRACE.event(
                     "vision_auto", step=step, hwnd=int(window),
-                    chars=len(desc),
+                    chars=len(desc), elements=len(elements),
+                    reading_chars=len(reading), summary_chars=len(summary),
                 )
         plan_text = (plan.prompt_text() + "\n") if plan is not None else ""
-        current_state = state_token(snap.get("text") or raw_text)
+        current_state = state_token(snap.get("text") or raw_text, vision_state)
         messages = [
             {"role": "system", "content": _SYSTEM},
             {
                 "role": "user",
                 "content": (
                     f"【任务】{task}\n"
+                    f"{window_note}\n"
                     f"{plan_text}"
                     f"【此刻的情况】{context or '没有额外背景'}\n"
                     f"【可启动的程序】{apps_hint or '（内置表为空）'}"
@@ -1622,6 +2519,10 @@ def run_task(plugin, task: str, context: str = "", goal_id: str = "",
         llm_errors = 0
         raw = str(raw or "")
         action = _parse(raw)
+        if action.get("repeat_override") and not _explicit_repeat_task(task):
+            action = dict(action)
+            action.pop("repeat_override", None)
+            append_log("[动作阀] 忽略模型自加的 repeat_override：任务没有明确要求重复")
         kind = str(action.get("action") or "").strip().lower()
         append_log(f"[电脑] 第{step}步 {raw[:120]}")
         TRACE.event(
@@ -1742,8 +2643,29 @@ def run_task(plugin, task: str, context: str = "", goal_id: str = "",
         if kind == "launch":
             name = str(action.get("name") or "").strip()
             key = name.lower()
-            existing = _existing_app_window(plugin, name, prefer) if name else 0
-            if existing:
+            if _should_skip_deictic_launch(task, name, int(window or 0)):
+                # “继续玩这个游戏”里的“这个”已经绑定到当前窗口；
+                # 模型再从目标清单挑一个 launch 会把任务带到别的程序上。
+                try:
+                    desktop_input.focus_window(int(window or 0))
+                except Exception:
+                    pass
+                launch_skip = {
+                    "ok": True,
+                    "hwnd": int(window or 0),
+                    "reused": True,
+                    "detail": "任务说的是当前窗口，已聚焦，不再启动其他程序",
+                }
+                continue_launch = False
+            else:
+                continue_launch = True
+            existing = (
+                _existing_app_window(plugin, name, prefer)
+                if continue_launch and name else 0
+            )
+            if not continue_launch:
+                pass
+            elif existing:
                 desktop_input.focus_window(existing)
                 launch_skip = {
                     "ok": True,
@@ -1775,6 +2697,8 @@ def run_task(plugin, task: str, context: str = "", goal_id: str = "",
             result = {"ok": False, "error": f"动作执行出错：{exc}"}
         if not isinstance(result, dict):
             result = {"ok": False, "error": "动作没有返回结果"}
+        if result.get("screen_token"):
+            vision_state = str(result["screen_token"])
         if not result.get("ok"):
             result.update(classify_error(result))
         verification = verify_action(action, result, backend, registry)
@@ -1798,6 +2722,8 @@ def run_task(plugin, task: str, context: str = "", goal_id: str = "",
                 ).strip("；")
         if int(result.get("hwnd") or 0):
             window = int(result["hwnd"])
+        if kind == "screenshot" and result.get("ok"):
+            _publish_visual_reading(int(window or 0), result)
         if plan is not None:
             plan.advance(kind, result, todo_done=bool(action.get("todo_done")))
         ACTION_VALVE.record(
@@ -1822,7 +2748,11 @@ def run_task(plugin, task: str, context: str = "", goal_id: str = "",
                 )
             except Exception:
                 pass
-        last_result = json.dumps(result, ensure_ascii=False)
+        action_result = {
+            key: value for key, value in result.items()
+            if key not in ("reading_text", "scene_summary")
+        }
+        last_result = json.dumps(action_result, ensure_ascii=False)
         lines.append(f"{_describe(action)}：{'成功' if result.get('ok') else result.get('error')}")
 
     summary = f"电脑动作达到安全上限 {safety_max_steps} 步，先停下（{task}）"
