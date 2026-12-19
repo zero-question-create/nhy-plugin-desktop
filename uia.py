@@ -50,7 +50,7 @@ def _snapshot_cache_ttl() -> float:
     except Exception:
         return 1.2
 _APPS_FILE = _PROJECT_DIR / "config" / "desktop_apps.json"
-_APPS_EXAMPLE = _PROJECT_DIR / "config" / "desktop_apps.example.json"
+_APPS_EXAMPLE = Path(__file__).resolve().parent / "defaults" / "desktop_apps.json"
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)

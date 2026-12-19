@@ -1,7 +1,7 @@
 {
   "id": "desktop",
   "name": "电脑",
-  "version": "1.4.2",
+  "version": "1.4.3",
   "api_version": 1,
   "min_host_version": "0.9.0",
   "kind": "app",
@@ -24,5 +24,8 @@
   "author": "Nascence",
   "homepage": "https://github.com/zero-question-create/nhy-plugin-desktop",
   "license": "MIT",
-  "source": "https://github.com/zero-question-create/nhy-plugin-desktop"
+  "source": "https://github.com/zero-question-create/nhy-plugin-desktop",
+  "config_templates": {
+    "desktop_apps.json": "defaults/desktop_apps.json"
+  }
 }
